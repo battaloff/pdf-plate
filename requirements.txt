@@ -1,3 +1,4 @@
+fonttools==4.69.1
 lxml==6.2.1
 numpy==2.4.4
 pikepdf==10.20.1
