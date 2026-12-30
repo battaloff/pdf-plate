@@ -48,6 +48,14 @@ Name: "{autodesktop}\PDF на пластину"; Filename: "{app}\PDF-plate.exe"
 Filename: "{app}\PDF-plate.exe"; Description: "{cm:LaunchProgram,PDF на пластину}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\PDF-plate.exe"; Flags: nowait; Check: Relaunch
 
+[UninstallRun]
+; программа может висеть в трее, перед удалением её надо закрыть
+Filename: "{app}\PDF-plate.exe"; Parameters: "--quit"; RunOnceId: "QuitApp"; Flags: runhidden
+
+[Registry]
+; автозапуск включает сам пользователь в меню трея, здесь он только убирается при удалении
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "PDF-plate"; Flags: uninsdeletevalue dontcreatekey
+
 [Code]
 function Relaunch: Boolean;
 var i: Integer;

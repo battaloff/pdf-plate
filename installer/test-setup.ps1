@@ -7,7 +7,7 @@ $dir = Join-Path $tmp 'app'
 New-Item -ItemType Directory $tmp | Out-Null
 $env:PLATEMARKS_HOME = Join-Path $tmp 'home'
 function Run($file, $arguments) {
-    $p = Start-Process $file -ArgumentList $arguments -PassThru
+    $p = if ($arguments) { Start-Process $file -ArgumentList $arguments -PassThru } else { Start-Process $file -PassThru }
     if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "$file не завершился за 2 минуты" }
     if ($p.ExitCode) { throw "$file завершился с кодом $($p.ExitCode)" }
 }
@@ -35,10 +35,18 @@ if (-not (Mine | Where-Object { $old -notcontains $_.Id })) { throw 'после 
 if (Mine | Where-Object { $old -contains $_.Id }) { throw 'старая копия осталась запущенной' }
 'OK обновление поверх открытой программы, она открылась снова'
 
-Mine | Stop-Process -Force
-Start-Sleep 1
+# вторая копия не запускается, крестик оставляет программу в трее
+$before = (Mine).Id
+Run $exe ''
+if (Mine | Where-Object { $before -notcontains $_.Id }) { throw 'запустилась вторая копия' }
+'OK вторая копия не запускается'
+$null = (Mine | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).CloseMainWindow()
+Start-Sleep 3
+if (-not (Mine)) { throw 'крестик закрыл программу, а не спрятал в трей' }
+'OK крестик прячет в трей, удаляем прямо так'
 Run (Join-Path $dir 'unins000.exe') '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
 for ($i = 0; $i -lt 20 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 500 }
 if (Test-Path $exe) { throw 'программа не удалилась' }
+if (Mine) { throw 'программа осталась запущенной после удаления' }
 'OK удаление'
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue

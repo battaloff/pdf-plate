@@ -1,4 +1,5 @@
 """PDF на пластину: клин CTP, линейка, подписи, логотип и перевод RGB → CMYK."""
+import hashlib
 import io
 import json
 import multiprocessing as mp
@@ -11,6 +12,55 @@ import traceback
 APP = 'PDF на пластину'
 HOME = os.environ.get('PLATEMARKS_HOME') or os.path.join(os.environ.get('APPDATA', '.'), 'PDF-plate')
 CFG = os.path.join(HOME, 'settings.json')
+PIPE = 'PDF-plate-' + hashlib.sha256(os.path.normcase(os.path.abspath(HOME)).encode()).hexdigest()[:16]
+RUN = r'Software\Microsoft\Windows\CurrentVersion\Run'
+
+
+# ---------- одна запущенная копия ----------
+def tell_running(cmd, file=''):
+    """Передать команду уже запущенной программе. Возвращает номер её процесса или None, если её нет."""
+    import ctypes
+    from PyQt6.QtNetwork import QLocalSocket
+    s = QLocalSocket()
+    s.connectToServer(PIPE)
+    if not s.waitForConnected(500):
+        return None
+    ctypes.windll.user32.AllowSetForegroundWindow(-1)      # иначе Windows не даст ей выйти на передний план
+    s.write(json.dumps(dict(cmd=cmd, file=file)).encode() + b'\n')
+    s.waitForBytesWritten(1000)
+    if not s.waitForReadyRead(5000):
+        return None
+    return int(bytes(s.readAll()).strip() or 0)
+
+
+def quit_running():
+    """Закрыть запущенную программу и дождаться её выхода (нужно при удалении)."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = wintypes.HANDLE
+    pid = tell_running('quit')
+    if pid:
+        h = k.OpenProcess(0x00100000, False, pid)
+        if h:
+            k.WaitForSingleObject(wintypes.HANDLE(h), 10000)
+            k.CloseHandle(wintypes.HANDLE(h))
+
+
+def autostart(on=None):
+    """Запуск вместе с Windows: без аргумента — включён ли, иначе включить или выключить."""
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN) as k:
+        if on is None:
+            try:
+                return winreg.QueryValueEx(k, 'PDF-plate')[0].lower().startswith(f'"{sys.executable}"'.lower())
+            except OSError:
+                return False
+        if on:
+            winreg.SetValueEx(k, 'PDF-plate', 0, winreg.REG_SZ, f'"{sys.executable}" --tray')
+        else:
+            try: winreg.DeleteValue(k, 'PDF-plate')
+            except OSError: pass
 
 
 # ---------- отдельный процесс: проверка и запись не подвешивают окно ----------
@@ -52,6 +102,7 @@ def main():
     from pikepdf import Name, Array, Dictionary
     from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
     from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
+    from PyQt6.QtNetwork import QLocalServer
     from PyQt6 import QtWidgets as W
     import convert
     import marks
@@ -133,16 +184,23 @@ def main():
             self.jid = 0
             self.profiles = convert.cmyk_profiles()
             self.load_cfg()
-            self.start_worker()
+            self.proc = self.conn = None              # рабочий процесс запускается, когда понадобится
+            self.quitting = False
             self.build()
+            self.build_tray()
+            self.listen()
             self.sharp = QTimer(self, singleShot=True, interval=180)
             self.sharp.timeout.connect(self.render_sharp)
             self.poll = QTimer(self, interval=60)
             self.poll.timeout.connect(self.check)
             self.poll.start()
             self.new, self.news, self.upd_busy, self.upd_stop = None, [], False, False
-            if getattr(sys, 'frozen', False) and time.time() - self.cfg.get('upd_time', 0) > 6 * 3600:
-                QTimer.singleShot(2000, lambda: self.look_update(False))
+            self.told = None
+            if getattr(sys, 'frozen', False):         # программа может висеть в трее неделями, поэтому проверяем и по часам
+                self.t_upd = QTimer(self, interval=3600 * 1000)
+                self.t_upd.timeout.connect(self.auto_update)
+                self.t_upd.start()
+                QTimer.singleShot(2000, self.auto_update)
             self.fill_list()
             self.show_props()
             self.update_state()
@@ -659,7 +717,17 @@ def main():
             self.proc.start()
             child.close()
 
+        def end_worker(self):
+            if self.proc is not None:
+                self.proc.terminate()
+                self.proc.join(3)
+                self.conn.close()
+            self.proc = self.conn = None
+
         def send(self, do, **k):
+            if self.proc is None or not self.proc.is_alive():
+                self.end_worker()
+                self.start_worker()
             self.jid += 1
             self.job = dict(k, do=do, id=self.jid)
             self.busy = True
@@ -668,7 +736,81 @@ def main():
             self.conn.send(self.job)
             self.update_state()
 
+        # ---- трей ----
+        def build_tray(self):
+            self.tray = W.QSystemTrayIcon(self.windowIcon() if not self.windowIcon().isNull() else app.windowIcon(), self)
+            self.tray.setToolTip(APP)
+            m = self.tray_menu = W.QMenu()
+            m.addAction('Открыть окно', self.show_up)
+            m.setDefaultAction(m.actions()[0])
+            m.addAction('Открыть PDF…', lambda: (self.show_up(), self.ask_open()))
+            m.addAction('Несколько файлов…', lambda: (self.show_up(), self.ask_batch()))
+            m.addSeparator()
+            if getattr(sys, 'frozen', False):
+                a = m.addAction('Запускать вместе с Windows')
+                a.setCheckable(True)
+                a.setChecked(autostart())
+                a.toggled.connect(autostart)
+            m.addAction('Проверить обновления', lambda: (self.show_up(), self.look_update(True)))
+            m.addSeparator()
+            m.addAction('Выход', self.quit_app)
+            self.tray.setContextMenu(m)
+            R = W.QSystemTrayIcon.ActivationReason
+            self.tray.activated.connect(lambda why: self.show_up() if why in (R.Trigger, R.DoubleClick) else None)
+            self.on_note = None
+            self.tray.messageClicked.connect(lambda: self.on_note and self.on_note())
+            self.tray.show()
+
+        def note(self, text, click=None, warn=False):
+            """Сообщение у часов, когда окно спрятано."""
+            self.on_note = click or self.show_up
+            I = W.QSystemTrayIcon.MessageIcon
+            self.tray.showMessage(APP, text, I.Warning if warn else I.Information, 10000)
+
+        def show_up(self):
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+        def quit_app(self, ask=True):
+            if ask and (self.busy and self.job['do'] == 'process' or self.batch):
+                self.show_up()
+                if W.QMessageBox.question(self, APP, 'Файл ещё записывается. Прервать и выйти?') != W.QMessageBox.StandardButton.Yes:
+                    return
+                self.stop()
+            self.quitting = True
+            self.close()
+
+        # ---- команды от второго запуска ----
+        def listen(self):
+            self.srv = QLocalServer(self)
+            self.srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+            self.srv.newConnection.connect(self.incoming)
+            self.srv.listen(PIPE)
+
+        def incoming(self):
+            s = self.srv.nextPendingConnection()
+
+            def read():
+                if not s.canReadLine(): return
+                try: m = json.loads(bytes(s.readLine()))
+                except ValueError: return
+                s.write(str(os.getpid()).encode())
+                s.waitForBytesWritten(500)
+                if m.get('cmd') == 'quit':
+                    return QTimer.singleShot(0, lambda: self.quit_app(False))
+                self.show_up()
+                f = m.get('file')
+                if f: QTimer.singleShot(0, lambda: self.open(f))
+            s.readyRead.connect(read)
+            s.disconnected.connect(s.deleteLater)
+            read()
+
         # ---- обновление ----
+        def auto_update(self):
+            if time.time() - self.cfg.get('upd_time', 0) > 6 * 3600: self.look_update(False)
+
         def look_update(self, loud):
             if self.upd_busy: return
             self.upd_busy = True
@@ -722,7 +864,11 @@ def main():
                     self.cfg['upd_time'] = time.time() if v is None else 0
                     self.new = v
                     self.a_upd.setVisible(v is not None)
-                    if v: self.b_upd.setText('Обновить до ' + v['version'])
+                    if v:
+                        self.b_upd.setText('Обновить до ' + v['version'])
+                        if not self.isVisible() and self.told != v['version']:
+                            self.told = v['version']
+                            self.note(f'Вышла версия {v["version"]}. Нажмите, чтобы обновить.', lambda: (self.show_up(), self.offer_update()))
                     if loud:
                         if v: self.offer_update()
                         else: W.QMessageBox.information(self, APP, f'У вас последняя версия: {VERSION}.')
@@ -731,6 +877,7 @@ def main():
                     except OSError as e:
                         W.QMessageBox.warning(self, APP, f'Не удалось запустить установщик: {e}')
                         continue
+                    self.quitting = True
                     self.close()
                     return
                 elif what == 'error' and loud:
@@ -738,9 +885,9 @@ def main():
 
         def check(self):
             self.check_news()
-            if not self.poll.isActive(): return
+            if not self.poll.isActive() or self.conn is None: return
             try:
-                while self.conn.poll():
+                while self.conn is not None and self.conn.poll():      # finished() может выключить рабочий процесс
                     m = self.conn.recv()
                     if m[1] != self.jid: continue
                     if m[0] == 'step':
@@ -750,7 +897,7 @@ def main():
                         self.finished(m[0] == 'done', m[2])
             except (EOFError, OSError):
                 was = self.busy
-                self.start_worker()
+                self.end_worker()
                 if was:
                     self.idle()
                     self.finished(False, 'обработка прервалась. Возможно, файлу не хватило памяти')
@@ -763,13 +910,11 @@ def main():
 
         def stop(self):
             part = (self.job or {}).get('dst')
-            self.proc.terminate()
-            self.proc.join(3)
+            self.end_worker()
             if part and os.path.exists(part + '.part'):
                 try: os.remove(part + '.part')
                 except OSError: pass
             self.batch, self.queue = None, []
-            self.start_worker()
             self.idle()
             self.statusBar().showMessage('Остановлено', 5000)
 
@@ -831,12 +976,16 @@ def main():
                     self.batch['bad'].append(f'{name}: {res}')
                 return self.next_file()
             if not good:
+                if not self.isVisible(): return self.note(f'{name}: не удалось сохранить. {res}', warn=True)
                 return W.QMessageBox.warning(self, APP, 'Не удалось сохранить: ' + res)
             t = 'Готово: ' + os.path.basename(job['dst'])
             if res['warnings']: t += '\n\nОбратите внимание:\n' + '\n'.join(res['warnings'])
             self.tell(t, job['dst'])
 
         def tell(self, text, target):
+            if not self.isVisible():
+                self.end_worker()
+                return self.note(text, lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(target)))
             m = W.QMessageBox(W.QMessageBox.Icon.Information, APP, text, parent=self)
             o = m.addButton('Открыть', W.QMessageBox.ButtonRole.AcceptRole)
             m.addButton('Закрыть', W.QMessageBox.ButtonRole.RejectRole)
@@ -845,17 +994,31 @@ def main():
 
         def closeEvent(self, e):
             self.save_cfg()
+            if not self.quitting:                     # крестик прячет окно в трей, запись файлов продолжается
+                e.ignore()
+                self.hide()
+                if not self.busy and not self.batch: self.end_worker()
+                if not self.cfg.get('tray_told'):
+                    self.cfg['tray_told'] = True
+                    self.save_cfg()
+                    self.note('Программа осталась здесь, у часов. Закрыть совсем: правой кнопкой по значку, «Выход».')
+                return
             self.poll.stop()
-            self.proc.terminate()
+            self.end_worker()
+            self.srv.close()
+            self.tray.hide()
             super().closeEvent(e)
+            app.quit()
 
     app = W.QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     app.setStyle('Fusion')
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     ico = os.path.join(marks.ASSETS, 'icon.png')
     app.setWindowIcon(QIcon(ico))
     win = Win()
-    win.show()
+    app.commitDataRequest.connect(lambda *_: setattr(win, 'quitting', True))      # не мешать выключению Windows
+    if '--tray' not in sys.argv: win.show()
     for a in sys.argv[1:]:
         if a.lower().endswith('.pdf') and os.path.exists(a):
             win.open(os.path.abspath(a))
@@ -871,6 +1034,12 @@ if __name__ == '__main__':
         import marks
         P = convert.cmyk_profiles()
         engine.process(sys.argv[2], sys.argv[3], marks.default_elements(), True, P[convert.default_profile(P)])
+        sys.exit(0)
+    if '--quit' in sys.argv:
+        quit_running()
+        sys.exit(0)
+    pdfs = [os.path.abspath(a) for a in sys.argv[1:] if a.lower().endswith('.pdf') and os.path.exists(a)]
+    if tell_running('show', pdfs[0] if pdfs else '') is not None:      # уже запущена: показать её окно
         sys.exit(0)
     app, win = main()
     code = app.exec()

@@ -51,6 +51,18 @@ if __name__ == '__main__':
     said.clear(); w.open(bad); ok('битый файл не роняет окно', said and w.path == src)
     w.send('process', src=src, dst=os.path.join(d, 'x.pdf'), **w.settings()); w.stop(); ok('остановка', not w.busy and not os.path.exists(os.path.join(d, 'x.pdf.part')))
     w.open(src); ok('после остановки работает', wait(lambda: w.info is not None))
+    # трей: крестик прячет, вторая копия будит, работа идёт и в спрятанном окне
+    notes = []; w.note = lambda t, click=None, warn=False: notes.append(t); q.quit = lambda: None
+    w.close(); ok('крестик прячет в трей', not w.isVisible() and w.poll.isActive() and w.tray.isVisible())
+    ok('в трее рабочий процесс выключен', w.proc is None); ok('подсказка о трее один раз', len(notes) == 1)
+    w.close(); w.show(); w.close(); ok('подсказка не повторяется', len(notes) == 1)
+    import subprocess
+    code = f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(A.__file__))!r}); import app; print(app.tell_running('show', {src!r}))"
+    pr = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE); wait(lambda: pr.poll() is not None, 20)
+    ok('вторая копия открывает окно первой', wait(lambda: w.isVisible(), 5) and pr.stdout.read().strip() == str(os.getpid()).encode())
+    ok('и передаёт ей файл', wait(lambda: w.info is not None and w.path == src, 20))
+    del w.tell; notes.clear(); big = os.path.join(d, 'из трея.pdf'); w.send('process', src=src, dst=big, **w.settings()); w.close()
+    ok('запись в трее доходит до конца', wait(lambda: bool(notes), 30) and os.path.exists(big) and 'Готово' in notes[0], str(notes)); w.show()
     # обновление: найдено → скачано → проверено → передано установщику
     import updater, http.server, threading, functools, hashlib, json
     srv = tempfile.mkdtemp(); body = os.urandom(3_000_000); open(os.path.join(srv, 'PDF-plate-setup.exe'), 'wb').write(body)
@@ -64,6 +76,5 @@ if __name__ == '__main__':
     man('99.0', '0' * 64); w.look_update(False); ok('новая версия показана', wait(lambda: w.new is not None, 10) and w.a_upd.isVisible())
     said.clear(); w.load_update(); wait(lambda: bool(said), 20); ok('подменённый файл не запускается', not ran and 'контрольная' in said[0], str(said))
     man('99.0', good); w.new = None; w.look_update(False); wait(lambda: w.new is not None, 10); w.load_update()
-    ok('обновление скачано и окно закрылось', wait(lambda: bool(ran), 20) and open(ran[0], 'rb').read() == body and not w.isVisible())
-    w.close()
+    ok('обновление скачано и программа вышла', wait(lambda: bool(ran), 20) and open(ran[0], 'rb').read() == body and not w.isVisible() and not w.poll.isActive() and not w.tray.isVisible())
     print('ИТОГ', fails or 'всё прошло'); sys.stdout.flush(); os._exit(len(fails))
