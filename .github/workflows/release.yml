@@ -1,0 +1,84 @@
+name: Сборка и выпуск
+
+# Подняли VERSION в app/version.py и отправили в main → проверки, установщик, новый выпуск.
+# Если выпуск с таким номером уже есть, проходят только проверки.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [test_engine.py, test_app.py]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -u ${{ matrix.suite }}
+        working-directory: app
+
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - run: python app/build.py --setup
+      - name: Установить, проверить, обновить поверх и удалить
+        shell: pwsh
+        run: ./installer/test-setup.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: setup
+          path: |
+            dist/PDF-plate-setup.exe
+            dist/latest.json
+            dist/notes.md
+
+  release:
+    needs: [test, setup]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: setup
+      - shell: pwsh
+        run: |
+          $v = (Get-Content latest.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+          $have = gh release list --limit 200 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { exit 1 }
+          if ($have -contains "v$v") { "Выпуск v$v уже есть, новый не нужен."; exit 0 }
+          gh release create "v$v" PDF-plate-setup.exe latest.json --target $env:GITHUB_SHA --title "PDF на пластину $v" --notes-file notes.md --latest
+          exit $LASTEXITCODE

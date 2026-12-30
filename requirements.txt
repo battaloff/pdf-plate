@@ -1,0 +1,9 @@
+lxml==6.2.1
+numpy==2.4.4
+pikepdf==10.20.1
+pillow==12.2.0
+PyMuPDF==1.27.2.3
+PyQt6==6.11.0
+PyQt6-Qt6==6.11.1
+PyQt6_sip==13.11.1
+pyinstaller==6.20.0
