@@ -24,6 +24,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=force
+ChangesAssociations=yes
 RestartApplications=no
 MinVersion=10.0
 
@@ -49,12 +50,25 @@ Filename: "{app}\PDF-plate.exe"; Description: "{cm:LaunchProgram,PDF на пла
 Filename: "{app}\PDF-plate.exe"; Flags: nowait; Check: Relaunch
 
 [UninstallRun]
-; программа может висеть в трее, перед удалением её надо закрыть
+; открытые окна программы перед удалением надо закрыть
 Filename: "{app}\PDF-plate.exe"; Parameters: "--quit"; RunOnceId: "QuitApp"; Flags: runhidden
 
 [Registry]
-; автозапуск включает сам пользователь в меню трея, здесь он только убирается при удалении
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "PDF-plate"; Flags: uninsdeletevalue dontcreatekey
+; автозапуск был в 1.2.0 вместе с треем, теперь не нужен
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "PDF-plate"; Flags: deletevalue dontcreatekey
+; «Открыть с помощью» и список программ по умолчанию. Саму программу по умолчанию Windows даёт выбрать только человеку
+Root: HKA; Subkey: "Software\Classes\PDF-plate.pdf"; ValueType: string; ValueData: "Документ PDF"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\PDF-plate.pdf\DefaultIcon"; ValueType: string; ValueData: "{app}\PDF-plate.exe,0"
+Root: HKA; Subkey: "Software\Classes\PDF-plate.pdf\shell\open\command"; ValueType: string; ValueData: """{app}\PDF-plate.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "PDF-plate.pdf"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\Applications\PDF-plate.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "PDF на пластину"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\PDF-plate.exe\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\PDF-plate.exe\shell\open\command"; ValueType: string; ValueData: """{app}\PDF-plate.exe"" ""%1"""
+Root: HKA; Subkey: "Software\PDF-plate"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\PDF-plate\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "PDF на пластину"
+Root: HKA; Subkey: "Software\PDF-plate\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Подготовка PDF к выводу на пластины"
+Root: HKA; Subkey: "Software\PDF-plate\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "PDF-plate.pdf"
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "PDF-plate"; ValueData: "Software\PDF-plate\Capabilities"; Flags: uninsdeletevalue
 
 [Code]
 function Relaunch: Boolean;

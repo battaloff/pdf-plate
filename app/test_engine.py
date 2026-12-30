@@ -140,6 +140,38 @@ ok('логотип и текст ставятся', len((z := pikepdf.open(dst))
 try:
     engine.process(src, src, els, False, PROF); ok('исходник не перезаписывается', False)
 except engine.PdfError: ok('исходник не перезаписывается', True)
+
+# ---- шаги Quite Imposing: выдуманные кнопки ----
+import buttons, fonts, impose, fitz as F
+MMx = marks.MM
+wh = lambda p, i=0: [round(v, 1) for v in (lambda b: ((b[2] - b[0]) / MMx, (b[3] - b[1]) / MMx))(marks.page_box(p.pages[i]))]
+D = lambda q: ''.join('<R N="%s">%s</R>' % (k, v) if not isinstance(v, dict) else '<DICT N="%s"><ITEMS>%s</ITEMS></DICT>' % (k, D(v)) for k, v in q.items())
+qd = os.path.join(T, 'quite'); os.makedirs(qd, exist_ok=True)
+back = os.path.join(T, 'подложка.pdf'); q = pikepdf.new(); q.add_blank_page(page_size=(500 * MMx, 400 * MMx)); q.pages[0].Contents = q.make_stream(b'0 0 0 1 k 0 0 20 20 re f'); q.save(back); q.close()
+steps = {'0': dict(Command='PageSizes', Params=dict(WhatSize='Custom', Scale='None', Action='AllSame', Rotate='None', FixedSize=dict(Width=300 * MMx, Height=200 * MMx))),
+         '1': dict(Command='TrimAndShift', Params=dict(Trim='Bigger', TrimBy=10 * MMx, TrimEdge='Bottom', Shift='None', Normalise='No')),
+         '2': dict(Command='PageTools', Params=dict(Action='RotatePages', Rotate='R90', Orientation='All')),
+         '3': dict(Command='Nup', Params=dict(Page=dict(Type='Background', Path=back), SheetAlign='BL', PageAlign='C'))}
+wrap = lambda q: '<?xml version="1.0"?><DICT><ITEMS>' + D(q) + '</ITEMS></DICT>'
+open(os.path.join(qd, 'qipanels5.xml'), 'w', encoding='utf-8').write(wrap(dict(Panels=dict(Panels={'0': dict(Lines='CS\tПроба 1\tГРУППА\tшаги')}))))
+open(os.path.join(qd, 'qiplusmemory5.xml'), 'w', encoding='utf-8').write(wrap(dict(Memory={'0': dict(Name='ГРУППА', Item={'0': dict(Name='шаги', Item=steps)})})))
+buttons.QUITE = qd; st = buttons.Store(os.path.join(T, 'home')); st.from_quite()
+ok('кнопка Quite прочитана', [(b['group'], b['name'], len(b['steps'])) for b in st.items] == [('ГРУППА', 'Проба 1', 4)] and not buttons.problem(st.items[0]), str(st.items)[:80])
+one = os.path.join(T, 'лист.pdf'); d = F.open(); g = d.new_page(width=280 * MMx, height=180 * MMx); g.insert_text((50, 50), 'Text', fontname='helv'); g.draw_rect((9, 9, 30, 30), fill=(1, 0, 0)); d.save(one); d.close()
+for n, want in ((1, [300, 200]), (2, [300, 210]), (3, [300, 210]), (4, [500, 400])):
+    o = os.path.join(T, f'шаг{n}.pdf'); r = engine.run(one, o, [dict(do='quite', name='Проба', steps=st.items[0]['steps'][:n])], 'лист', st.find)
+    with pikepdf.open(o) as p: ok(f'шагов {n}: размер листа', wh(p) == want or (n == 3 and marks.page_rotation(p.pages[0]) in (90, 270)), f'{wh(p)}')
+os.rename(back, back + '.x'); engine.run(one, o, [dict(do='quite', name='П', steps=st.items[0]['steps'])], 'лист', st.find); ok('подложка берётся из копии', True)
+try: engine.run(one, os.path.join(T, 'нет.pdf'), [dict(do='quite', name='П', steps=st.items[0]['steps'])], 'лист', lambda p: None); ok('без подложки отказ', False)
+except engine.PdfError as e: ok('без подложки отказ', 'не найдена подложка' in str(e) and not os.path.exists(os.path.join(T, 'нет.pdf')), str(e))
+ok('незнакомый шаг не выполняется', impose.problem('PageSizes', dict(WhatSize='Custom', Scale='Fit', FixedSize=dict(Width=1, Height=1))) is not None)
+o = os.path.join(T, 'цепочка.pdf')
+r = engine.run(one, o, [dict(do='quite', name='700-500', steps=buttons.size_button('x', 700, 500)['steps']), dict(do='cmyk', profile=PROF), dict(do='embed'), dict(do='subset'),
+                        dict(do='marks', elements=marks.default_elements(), profile=PROF)], 'Имя заказа', st.find)
+with F.open(o) as d, pikepdf.open(o) as p:
+    f = fonts.summary(d)
+    ok('цепочка: размер, CMYK, шрифты, подписи', wh(p) == [700, 500] and not engine.analyze(o)[0].needs and not f['missing'] and not f['full'] and len(r['done']) == 5, str(r))
+ok('рабочие файлы убраны', not [n for n in os.listdir(T) if n.endswith(('.step', '.part'))])
 if len(sys.argv) > 2:                          # тот же набор через собранный exe
     import subprocess
     for f in ('слож.pdf', 'xmp_обычное.pdf', 'xmp_испорченное.pdf'):

@@ -1,0 +1,354 @@
+"""Окно настроек и выбор действий для нескольких файлов. Настройки действуют сразу, без «ОК»."""
+import copy
+import os
+import sys
+from PyQt6.QtCore import QSize, Qt
+from PyQt6 import QtWidgets as W
+import buttons
+import convert
+from version import VERSION
+from window import APP, THEMES, Combo, DSpin, FontCombo, Spin, explain, label, push, row
+
+
+def choice(opts, now, fn):
+    c = Combo()
+    for v, t in opts: c.addItem(t, v)
+    c.setCurrentIndex(max(0, c.findData(now)))
+    c.currentIndexChanged.connect(lambda *_: fn(c.currentData()))
+    return c
+
+
+class Settings(W.QDialog):
+    def __init__(self, win, page=0):
+        super().__init__(win)
+        self.win, self.cfg = win, win.cfg
+        self.setWindowTitle('Настройки')
+        self.resize(780, 560)
+        lay = W.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.nav = W.QListWidget(objectName='nav')
+        self.nav.setFixedWidth(180)
+        self.pages = W.QStackedWidget()
+        for name, make in (('Вид', self.view), ('Цвет', self.colour), ('Кнопки размеров', self.sizes), ('Шкала и подписи', self.marks),
+                           ('Сохранение', self.saving), ('Программа', self.program)):
+            i = W.QListWidgetItem(name, self.nav)
+            i.setSizeHint(QSize(150, self.fontMetrics().height() + 18))
+            w = W.QWidget()
+            v = W.QVBoxLayout(w)
+            v.setContentsMargins(22, 18, 22, 12)
+            v.setSpacing(10)
+            h = label(name, 'head')
+            f = h.font()
+            f.setPointSize(self.cfg['ui_size'] + 4)
+            h.setFont(f)
+            v.addWidget(h)
+            make(v)
+            self.pages.addWidget(w)
+        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.nav.setCurrentRow(page)
+        right = W.QVBoxLayout()
+        right.addWidget(self.pages, 1)
+        b = push('Закрыть', self.accept, True)
+        r = row(b)
+        r.insertStretch(0)
+        r.setContentsMargins(22, 0, 22, 16)
+        right.addLayout(r)
+        lay.addWidget(self.nav)
+        lay.addLayout(right, 1)
+
+    @staticmethod
+    def form(v):
+        f = W.QFormLayout()
+        f.setSpacing(10)
+        f.setFieldGrowthPolicy(f.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        v.addLayout(f)
+        return f
+
+    # ---- вид ----
+    def view(self, v):
+        f = self.form(v)
+        f.addRow('Тема', choice(THEMES, self.cfg['theme'], lambda x: self.win.option(theme=x)))
+        c = FontCombo(self.cfg['ui_font'])
+        c.currentFontChanged.connect(lambda q: self.win.option(ui_font=q.family()))
+        f.addRow('Шрифт программы', c)
+        s = Spin(minimum=8, maximum=14, suffix=' пт')
+        s.setValue(self.cfg['ui_size'])
+        s.valueChanged.connect(lambda x: self.win.option(ui_size=x))
+        f.addRow('Размер шрифта', s)
+        f.addRow('При открытии показать', choice([('sheet', 'Весь лист'), ('marks', 'Низ листа крупно, где шкала')], self.cfg['start'],
+                                                 lambda x: self.win.option(start=x)))
+        v.addStretch()
+
+    # ---- цвет ----
+    def colour(self, v):
+        f = self.form(v)
+        P = self.win.profiles
+        c = choice([(p, p) for p in P], self.cfg['profile'], lambda x: self.win.option(profile=x))
+        c.setEnabled(bool(P))
+        f.addRow('Профиль по умолчанию', c)
+        s = Spin(minimum=0, maximum=40, suffix=' %')
+        s.setValue(int(self.cfg['black']))
+        s.valueChanged.connect(lambda x: self.win.option(black=x))
+        f.addRow('Чёрный RGB → K100, до', s)
+        v.addWidget(label('Текст и вектор, где R, G и B не выше этого значения, станут чистым чёрным K=100. '
+                          'Для отдельного файла профиль можно сменить в правой панели, на настройку это не влияет.', 'muted'))
+        if not P:
+            v.addWidget(label('CMYK-профили не найдены в Windows.', 'bad'))
+        elif not any(p in P for p in convert.GOOD):
+            v.addWidget(label('На этом ПК нет Coated FOGRA39 или ISO Coated v2. Проверьте, что выбран нужный профиль: от него зависит цвет.', 'warn'))
+        v.addStretch()
+
+    # ---- кнопки размеров ----
+    def sizes(self, v):
+        v.addWidget(label('Галочка — кнопка видна на панели. Двойной щелчок — переименовать.', 'muted'))
+        self.tree = W.QTreeWidget(headerHidden=True, rootIsDecorated=False)
+        self.tree.setIndentation(14)
+        v.addWidget(self.tree, 1)
+        self.fill_tree()
+        self.tree.itemChanged.connect(self.edited)
+        v.addLayout(row(push('Новый размер…', self.new_size), push('Выше', lambda: self.move_button(-1)), push('Ниже', lambda: self.move_button(1)),
+                        push('Удалить', self.drop)))
+        q = push('Взять из Quite Imposing', self.from_quite)
+        q.setEnabled(buttons.available())
+        v.addLayout(row(q, push('Сохранить в файл…', self.export), push('Загрузить из файла…', self.load)))
+        self.l_miss = label('', 'warn')
+        v.addWidget(self.l_miss)
+        self.missing()
+
+    def missing(self):
+        m = self.win.store.missing()
+        self.l_miss.setText('Не найдены подложки: ' + ', '.join(m) if m else '')
+        self.l_miss.setVisible(bool(m))
+
+    def fill_tree(self, cur=None):
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        top = {}
+        for b in self.win.store.items:
+            if b['group'] not in top:
+                g = top[b['group']] = W.QTreeWidgetItem(self.tree, [b['group']])
+                g.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                g.setExpanded(True)
+            i = W.QTreeWidgetItem(top[b['group']], [b['name']])
+            i.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEditable)
+            i.setCheckState(0, Qt.CheckState.Unchecked if b.get('hidden') else Qt.CheckState.Checked)
+            i.setToolTip(0, explain(b) if not buttons.problem(b) else 'Не поддерживается: ' + buttons.problem(b))
+            i.button = b
+            if b is cur: self.tree.setCurrentItem(i)
+        self.tree.blockSignals(False)
+
+    def keep(self, items, cur=None):
+        try: self.win.store.change(items)
+        except OSError as e: W.QMessageBox.warning(self, APP, f'Не удалось записать кнопки: {e}')
+        self.fill_tree(cur)
+        self.missing()
+
+    def edited(self, i, _):
+        b, name = i.button, i.text(0).strip()
+        b['name'] = name or b['name']
+        b['hidden'] = i.checkState(0) != Qt.CheckState.Checked
+        if not name: i.setText(0, b['name'])
+        try: self.win.store.change(self.win.store.items)
+        except OSError as e: W.QMessageBox.warning(self, APP, f'Не удалось записать кнопки: {e}')
+
+    def picked(self):
+        return getattr(self.tree.currentItem(), 'button', None)
+
+    def move_button(self, d):
+        b, L = self.picked(), list(self.win.store.items)
+        if b is None: return
+        same = [k for k, x in enumerate(L) if x['group'] == b['group']]
+        k = next(n for n, i in enumerate(same) if L[i] is b)
+        if 0 <= k + d < len(same):
+            L[same[k]], L[same[k + d]] = L[same[k + d]], L[same[k]]
+            self.keep(L, b)
+
+    def drop(self):
+        b = self.picked()
+        if b is not None and W.QMessageBox.question(self, APP, f'Удалить кнопку «{b["name"]}»?') == W.QMessageBox.StandardButton.Yes:
+            self.keep([x for x in self.win.store.items if x is not b])
+
+    def new_size(self):
+        d = W.QDialog(self)
+        d.setWindowTitle('Новый размер')
+        f = W.QFormLayout(d)
+        w, h = (DSpin(minimum=10, maximum=5000, decimals=1, suffix=' мм') for _ in range(2))
+        w.setValue(700); h.setValue(500)
+        n = W.QLineEdit(placeholderText='например, 700-500')
+        f.addRow('Ширина', w); f.addRow('Высота', h); f.addRow('Название', n)
+        f.addRow(label('Страница встанет по центру, без масштаба: лишнее обрежется, недостающее станет полем.', 'muted'))
+        f.addRow(push('Добавить', d.accept, True))
+        if d.exec() == d.DialogCode.Accepted:
+            b = buttons.size_button(n.text().strip() or f'{w.value():g}-{h.value():g}', w.value(), h.value())
+            self.keep(self.win.store.items + [b], b)
+
+    def from_quite(self):
+        if self.win.store.items and W.QMessageBox.question(
+                self, APP, 'Взять кнопки из Quite Imposing заново? Переименования и порядок вернутся как в Quite. '
+                'Скрытые кнопки и ваши размеры останутся.') != W.QMessageBox.StandardButton.Yes: return
+        try: self.win.store.from_quite()
+        except (ValueError, OSError) as e: return W.QMessageBox.warning(self, APP, f'Не получилось: {e}')
+        self.fill_tree(); self.missing()
+
+    def export(self):
+        p, _ = W.QFileDialog.getSaveFileName(self, 'Сохранить кнопки', 'Кнопки размеров.plate', 'Кнопки (*.plate)')
+        if p:
+            try: self.win.store.export(p)
+            except OSError as e: W.QMessageBox.warning(self, APP, f'Не удалось записать: {e}')
+
+    def load(self):
+        p, _ = W.QFileDialog.getOpenFileName(self, 'Загрузить кнопки', '', 'Кнопки (*.plate)')
+        if not p or self.win.store.items and W.QMessageBox.question(self, APP, 'Заменить все нынешние кнопки кнопками из файла?') \
+                != W.QMessageBox.StandardButton.Yes: return
+        try: self.win.store.load(p)
+        except (ValueError, OSError) as e: return W.QMessageBox.warning(self, APP, f'Не получилось: {e}')
+        self.fill_tree(); self.missing()
+
+    # ---- шкала и подписи ----
+    def marks(self, v):
+        v.addWidget(label('Что ставит кнопка «Поставить набор». Тексты, шрифты и место каждого элемента меняются в правой панели окна.', 'muted'))
+        self.set = W.QListWidget()
+        v.addWidget(self.set, 1)
+        self.fill_set()
+        self.set.itemChanged.connect(self.set_changed)
+        v.addLayout(row(push('Вернуть набор как в PitStop', self.reset)))
+
+    def fill_set(self):
+        self.set.blockSignals(True)
+        self.set.clear()
+        for e in self.win.els:
+            i = W.QListWidgetItem(e['name'])
+            i.setFlags(i.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            i.setCheckState(Qt.CheckState.Checked if e['enabled'] else Qt.CheckState.Unchecked)
+            self.set.addItem(i)
+        self.set.blockSignals(False)
+
+    def set_changed(self, i):
+        self.win.els[self.set.row(i)]['enabled'] = i.checkState() == Qt.CheckState.Checked
+        self.cfg.put(elements=self.win.els)
+
+    def reset(self):
+        if W.QMessageBox.question(self, APP, 'Вернуть исходный набор? Ваши правки, тексты и логотипы из списка пропадут.') \
+                == W.QMessageBox.StandardButton.Yes:
+            self.win.reset()
+            self.fill_set()
+
+    # ---- сохранение ----
+    def saving(self, v):
+        f = self.form(v)
+        e = W.QLineEdit(self.cfg['suffix'])
+        e.setMaxLength(40)
+        e.setPlaceholderText('ничего')
+
+        def suffix():
+            t = ''.join(c for c in e.text() if c not in '\\/:*?"<>|')
+            if t != e.text(): e.setText(t)
+            self.win.option(suffix=t)
+        e.editingFinished.connect(suffix)
+        f.addRow('Добавлять к имени файла', e)
+        self.b_dir = push('', self.pick_dir)
+
+        def where(x):
+            self.win.option(where=x)
+            self.show_dir()
+            if x == 'fixed' and not self.cfg['folder']: self.pick_dir()
+        f.addRow('Предлагать папку', choice([('same', 'Где лежит исходный файл'), ('last', 'Куда сохраняли в прошлый раз'), ('fixed', 'Всегда эту:')],
+                                            self.cfg['where'], where))
+        f.addRow('', self.b_dir)
+        self.show_dir()
+        f.addRow('После сохранения', choice([('ask', 'Показать сообщение'), ('open', 'Сразу открыть готовый файл'), ('none', 'Ничего')],
+                                            self.cfg['after'], lambda x: self.win.option(after=x)))
+        v.addWidget(label('Исходный файл программа не меняет и не занимает: она работает с его копией.', 'muted'))
+        v.addStretch()
+
+    def show_dir(self):
+        self.b_dir.setText(self.cfg['folder'] or 'Выбрать папку…')
+        self.b_dir.setEnabled(self.cfg['where'] == 'fixed')
+
+    def pick_dir(self):
+        d = W.QFileDialog.getExistingDirectory(self, 'Папка для готовых файлов', self.cfg['folder'])
+        if d: self.win.option(folder=d)
+        self.show_dir()
+
+    # ---- программа ----
+    def program(self, v):
+        v.addWidget(label(f'Версия {VERSION}'))
+        k = W.QCheckBox('Проверять обновления при запуске')
+        k.setChecked(bool(self.cfg['updates']))
+        k.toggled.connect(lambda x: self.win.option(updates=x))
+        v.addWidget(k)
+        r = row(push('Проверить сейчас', lambda: self.win.look_update(True)))
+        r.addStretch()
+        v.addLayout(r)
+        v.addWidget(W.QFrame(objectName='line'))
+        v.addWidget(label('Открывать PDF этой программой', 'head'))
+        v.addWidget(label('Windows разрешает выбрать это только вам. Откроются параметры Windows: найдите .pdf и выберите «PDF на пластину».', 'muted'))
+        b = push('Сделать программой по умолчанию…', lambda: os.startfile('ms-settings:defaultapps?registeredAppUser=PDF-plate'))
+        b.setEnabled(getattr(sys, 'frozen', False))
+        r = row(b)
+        r.addStretch()
+        v.addLayout(r)
+        v.addStretch()
+
+
+class Batch(W.QDialog):
+    """Что сделать с несколькими файлами. Выбор запоминается."""
+    def __init__(self, win, files):
+        super().__init__(win)
+        self.win, self.dir = win, win.folder(files[0])
+        was = win.cfg['batch']
+        self.setWindowTitle('Несколько файлов')
+        self.setMinimumWidth(460)
+        v = W.QVBoxLayout(self)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(10)
+        v.addWidget(label(f'Файлов: {len(files)}. Что с ними сделать?', 'head'))
+        self.size = Combo()
+        self.size.addItem('Не менять размер', None)
+        for b in win.store.items:
+            if not b.get('hidden') and not buttons.problem(b): self.size.addItem(f'{b["group"]}: {b["name"]}', b)
+        self.size.setCurrentIndex(max(0, self.size.findText(was.get('size', ''))))
+        self.prof = Combo()
+        self.prof.addItems(list(win.profiles))
+        self.prof.setCurrentText(win.cfg['profile'] or '')
+        f = W.QFormLayout()
+        f.addRow('Размер', self.size)
+        v.addLayout(f)
+        self.c = {}
+        for k, t in (('cmyk', 'Перевести RGB в CMYK'), ('embed', 'Встроить недостающие шрифты'), ('subset', 'Subset: только нужные буквы'),
+                     ('marks', 'Поставить шкалу и подписи (набор)')):
+            self.c[k] = W.QCheckBox(t)
+            self.c[k].setChecked(bool(was.get(k)))
+            self.c[k].toggled.connect(self.refresh)
+            v.addWidget(self.c[k])
+            if k == 'cmyk': v.addWidget(self.prof)
+        if not win.profiles:
+            self.c['cmyk'].setChecked(False)
+            self.c['cmyk'].setEnabled(False)
+        self.size.currentIndexChanged.connect(self.refresh)
+        self.b_dir = push('', self.pick)
+        v.addWidget(self.b_dir)
+        self.go = push('Начать', self.accept, True)
+        v.addLayout(row(push('Отмена', self.reject), self.go))
+        self.refresh()
+
+    def refresh(self, *_):
+        self.prof.setEnabled(self.c['cmyk'].isChecked())
+        self.b_dir.setText('Папка для готовых: ' + self.fontMetrics().elidedText(self.dir, Qt.TextElideMode.ElideMiddle, 300))
+        self.go.setEnabled(self.size.currentIndex() > 0 or any(c.isChecked() for c in self.c.values()))
+
+    def pick(self):
+        self.dir = W.QFileDialog.getExistingDirectory(self, 'Папка для готовых файлов', self.dir) or self.dir
+        self.refresh()
+
+    def result_acts(self):
+        w, on = self.win, {k: c.isChecked() for k, c in self.c.items()}
+        w.cfg.put(batch=dict(on, size=self.size.currentText()))
+        acts, b = [], self.size.currentData()
+        if b: acts.append(dict(do='quite', name=b['name'], steps=b['steps']))
+        if on['cmyk']: acts.append(dict(do='cmyk', profile=w.profiles.get(self.prof.currentText()), black=w.cfg['black'] / 100))
+        for k in ('embed', 'subset'):
+            if on[k]: acts.append(dict(do=k))
+        if on['marks']: acts.append(w.marks_act([copy.deepcopy(e) for e in w.els if e['enabled']], self.prof.currentText()))
+        return acts, self.dir

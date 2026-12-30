@@ -54,11 +54,19 @@ class Store:
         os.replace(self.file + '.new', self.file)
         self.items = items
 
+    def change(self, items):
+        self.save(items, {})
+
     def missing(self):
         return sorted({re.split(r'[\\/]', q)[-1] for b in self.items for q in paths(b['steps']) if not self.find(q)})
 
     def from_quite(self):
+        """Забрать кнопки заново. Свои кнопки и то, что скрыто, остаются."""
         items = read_quite()
+        off = {json.dumps(b['steps'], sort_keys=True) for b in self.items if b.get('hidden')}
+        for b in items:
+            if json.dumps(b['steps'], sort_keys=True) in off: b['hidden'] = True
+        items += [b for b in self.items if b.get('own')]
         t = {local(q): q for b in items for q in paths(b['steps']) if os.path.isfile(q)}
         self.save(items, t)
 
@@ -78,6 +86,13 @@ class Store:
         except (KeyError, ValueError, zipfile.BadZipFile):
             raise ValueError('это не файл с кнопками')
         self.save(items, t)
+
+
+def size_button(name, w, h):
+    """Своя кнопка: лист w × h мм, страница по центру."""
+    k = 72 / 25.4
+    return dict(group='СВОИ', name=name, own=True, steps=[dict(cmd='PageSizes', p=dict(WhatSize='Custom', Scale='None', Action='AllSame',
+                Rotate='None', FixedSize=dict(Width=f'{w * k:.4f}', Height=f'{h * k:.4f}')))])
 
 
 def check(items):

@@ -35,18 +35,29 @@ if (-not (Mine | Where-Object { $old -notcontains $_.Id })) { throw 'после 
 if (Mine | Where-Object { $old -contains $_.Id }) { throw 'старая копия осталась запущенной' }
 'OK обновление поверх открытой программы, она открылась снова'
 
-# вторая копия не запускается, крестик оставляет программу в трее
-$before = (Mine).Id
-Run $exe ''
-if (Mine | Where-Object { $before -notcontains $_.Id }) { throw 'запустилась вторая копия' }
-'OK вторая копия не запускается'
-$null = (Mine | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).CloseMainWindow()
-Start-Sleep 3
-if (-not (Mine)) { throw 'крестик закрыл программу, а не спрятал в трей' }
-'OK крестик прячет в трей, удаляем прямо так'
+# «Открыть с помощью» и список программ по умолчанию
+$cls = 'HKCU:\Software\Classes'
+$cmd = (Get-Item "$cls\PDF-plate.pdf\shell\open\command").GetValue('')
+if ($cmd -ne """$exe"" ""%1""") { throw "команда открытия: $cmd" }
+if ((Get-Item "$cls\.pdf\OpenWithProgids").GetValueNames() -notcontains 'PDF-plate.pdf') { throw 'нет в «Открыть с помощью»' }
+$cap = (Get-ItemProperty 'HKCU:\Software\RegisteredApplications').'PDF-plate'
+if ((Get-ItemProperty "HKCU:\$cap\FileAssociations").'.pdf' -ne 'PDF-plate.pdf') { throw 'нет в программах по умолчанию' }
+'OK программа есть в «Открыть с помощью» и в программах по умолчанию'
+
+# крестик закрывает программу совсем, исходный файл не занят
+(Mine | Where-Object MainWindowHandle -ne 0) | ForEach-Object { $null = $_.CloseMainWindow() }
+for ($i = 0; $i -lt 30 -and (Mine); $i++) { Start-Sleep -Milliseconds 500 }
+if (Mine) { throw 'крестик не закрыл программу' }
+'OK крестик закрывает программу'
+Start-Process $exe """$tmp\in.pdf"""
+for ($i = 0; $i -lt 60 -and -not (Mine | Where-Object MainWindowTitle -like 'in.pdf*'); $i++) { Start-Sleep -Milliseconds 500 }
+if (-not (Mine | Where-Object MainWindowTitle -like 'in.pdf*')) { throw 'файл не открылся' }
+Move-Item "$tmp\in.pdf" "$tmp\in2.pdf"
+'OK файл открыт, исходный не занят, удаляем прямо так'
 Run (Join-Path $dir 'unins000.exe') '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
 for ($i = 0; $i -lt 20 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 500 }
 if (Test-Path $exe) { throw 'программа не удалилась' }
 if (Mine) { throw 'программа осталась запущенной после удаления' }
+if (Test-Path "$cls\PDF-plate.pdf") { throw 'в реестре остались записи' }
 'OK удаление'
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
