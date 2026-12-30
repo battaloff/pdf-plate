@@ -269,8 +269,8 @@ class Worker:
             return UNKNOWN
         try:
             if isinstance(o, Name):
-                n = ABBR.get(str(o), str(o))
                 spaces = res.get('/ColorSpace', Dictionary()) if res is not None else Dictionary()
+                n = str(o) if str(o) in spaces else ABBR.get(str(o), str(o))      # краска в файле может называться и /G
                 base = {'/DeviceRGB': (RGB, '/DefaultRGB'), '/DeviceCMYK': (CMYK, '/DefaultCMYK'),
                         '/DeviceGray': (GRAY, '/DefaultGray'), '/CalRGB': (RGB, ''), '/CalGray': (GRAY, '')}
                 if n in base:

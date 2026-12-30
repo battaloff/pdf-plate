@@ -11,10 +11,11 @@ import threading
 import time
 import uuid
 import fitz
+import numpy as np
 import pikepdf
 from pikepdf import Name, Array, Dictionary
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, QUrl
-from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QIntValidator, QKeySequence, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QLibraryInfo, QRectF, Qt, QTimer, QTranslator, QUrl
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QIntValidator, QKeySequence, QPainter, QPen, QPixmap, QTransform
 from PyQt6.QtNetwork import QLocalServer
 from PyQt6 import QtWidgets as W
 import app as core
@@ -22,6 +23,7 @@ import buttons
 import convert
 import impose
 import marks
+import seps
 import theme
 import updater
 from version import VERSION
@@ -72,6 +74,11 @@ class View(W.QGraphicsView):
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         self.setDragMode(self.DragMode.ScrollHandDrag)
         self.setAcceptDrops(False)
+        self.setMouseTracking(True)
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        self.win.probe(self.mapToScene(e.position().toPoint()))
 
     def wheelEvent(self, e):
         self.win.zoom(1.2 if e.angleDelta().y() > 0 else 1 / 1.2)
@@ -172,13 +179,41 @@ def explain(b):
     return b['name'] + '\n' + '\n'.join('• ' + impose.describe(s['cmd'], s['p']) for s in b['steps'])
 
 
+class Fold(W.QWidget):
+    """Раздел, который сворачивается щелчком по названию. Что свёрнуто, помнят настройки."""
+    def __init__(self, win, name, count=None, force=False):
+        super().__init__()
+        self.win, self.name, self.count = win, name, count
+        v = W.QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        self.head = W.QPushButton(objectName='fold')
+        self.head.clicked.connect(self.flip)
+        self.body = W.QWidget()
+        self.lay = W.QVBoxLayout(self.body)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.lay.setSpacing(8)
+        v.addWidget(self.head)
+        v.addWidget(self.body)
+        self.show_body(force or name not in win.cfg['folded'])
+
+    def show_body(self, on):
+        self.body.setVisible(on)
+        self.head.setText(('▾  ' if on else '▸  ') + self.name + (f'   {self.count}' if self.count else ''))
+
+    def flip(self):
+        on = self.body.isHidden()
+        self.show_body(on)
+        self.win.cfg.put(folded=[n for n in self.win.cfg['folded'] if n != self.name] + ([] if on else [self.name]))
+
+
 # ---------- настройки программы ----------
 class Config(dict):
     """Окон может быть несколько: в файл пишется только то, что поменяли в этом."""
     def __init__(self, profiles):
         super().__init__(elements=marks.default_elements(), profile=convert.default_profile(profiles), black=15, theme='system',
                          ui_font='Segoe UI', ui_size=9, suffix='_plate', where='same', folder='', after='ask', start='sheet',
-                         updates=True, recent=[], batch={})
+                         updates=True, recent=[], batch={}, folded=[], keys={}, over=98, over_auto=False, warn_spots=True)
         self.update(self.read())
         if self['profile'] not in profiles: self['profile'] = convert.default_profile(profiles)
         for el in self['elements']: el.setdefault('id', uuid.uuid4().hex)
@@ -245,6 +280,9 @@ class Win(W.QMainWindow):
         self.page, self.cur, self.items, self.fitted, self.busy = 0, None, {}, True, False
         self.on, self.hist, self.pos, self.saved, self.infos, self.last = set(), [], 0, None, {}, ('', 0)
         self.queue, self.batch, self.job, self.jid = [], None, None, 0
+        self.mode, self.extra, self.cover, self.fine, self.ink_off, self.tools = None, None, None, None, set(), []
+        self.again = QTimer(self, singleShot=True, interval=250)
+        self.again.timeout.connect(self.refresh)
         self.proc = self.conn = None                  # рабочий процесс запускается, когда понадобится
         self.space = Space()
         self.profiles = convert.cmyk_profiles()
@@ -283,10 +321,9 @@ class Win(W.QMainWindow):
             a = QAction(text, self)
             a.triggered.connect(lambda *_: fn())
             keys = [keys] if isinstance(keys, str) else list(keys)
-            a.setShortcuts([QKeySequence(k) for k in keys])
-            a.setToolTip((tip or text.rstrip('…')) + (f' ({keys[0]})' if keys else ''))
-            a.pic = ic
+            a.pic, a.keys, a.tip = ic, keys, tip or text.rstrip('…')
             self.acts[name] = a
+            self.addAction(a)
             return a
         act('open', 'Открыть…', self.ask_open, 'Ctrl+O', 'Открыть PDF', 'open')
         act('save', 'Сохранить как…', self.ask_save, ('Ctrl+Shift+S', 'Ctrl+S'), 'Сохранить готовый PDF под новым именем. Исходный файл не меняется', 'save')
@@ -304,6 +341,16 @@ class Win(W.QMainWindow):
         act('bottom', 'Показать шкалу крупно', self.zoom_bottom, 'Ctrl+1', None, 'marks')
         act('upd', 'Проверить обновления', lambda: self.look_update(True))
         act('about', 'О программе', lambda: W.QMessageBox.information(self, APP, f'{APP}, версия {VERSION}'))
+        act('cmyk', 'Перевести RGB в CMYK', self.do_cmyk, (), 'Перевести RGB в выбранный профиль и убрать ICC-метки')
+        act('rgb', 'Показать, где RGB', lambda: self.set_mode('rgb'), (), 'Подсветить на листе всё, что в RGB')
+        act('plates', 'Цветоделение', lambda: self.set_mode('plates'), 'Ctrl+Alt+Shift+Y', 'Показать лист по краскам, как он выйдет на формы', 'plates')
+        act('over', 'Чёрный оверпринт', self.do_over, (), 'Включить оверпринт всему чистому чёрному')
+        act('embed', 'Встроить', lambda: self.do(dict(do='embed')), (), 'Встроить недостающие шрифты из Windows, если ширина букв совпадает')
+        act('subset', 'Subset', lambda: self.do(dict(do='subset')), (), 'Оставить во встроенных шрифтах только использованные буквы')
+        act('marks', 'Поставить набор', self.put_marks, 'Ctrl+Alt+Shift+A', 'Поставить шкалу и подписи, отмеченные в настройках')
+        act('clear', 'Убрать всё', self.clear_marks, (), 'Убрать с листа шкалу и подписи')
+        self.acts['rgb'].setCheckable(True)
+        self.acts['plates'].setCheckable(True)
         A = self.acts
         mb = self.menuBar()
         m = mb.addMenu('Файл')
@@ -312,9 +359,9 @@ class Win(W.QMainWindow):
         self.m_recent.aboutToShow.connect(self.fill_recent)
         for k in ('save', 'batch', None, 'close', 'quit'): m.addAction(A[k]) if k else m.addSeparator()
         m = mb.addMenu('Правка')
-        for k in ('undo', 'redo', None, 'set'): m.addAction(A[k]) if k else m.addSeparator()
+        for k in ('undo', 'redo', None, 'cmyk', 'over', 'embed', 'subset', None, 'marks', 'clear', None, 'set'): m.addAction(A[k]) if k else m.addSeparator()
         m = mb.addMenu('Вид')
-        for k in ('fit', 'bottom', 'plus', 'minus', None, 'prev', 'next', None): m.addAction(A[k]) if k else m.addSeparator()
+        for k in ('fit', 'bottom', 'plus', 'minus', None, 'plates', 'rgb', None, 'prev', 'next', None): m.addAction(A[k]) if k else m.addSeparator()
         t = m.addMenu('Тема')
         self.a_theme = {}
         for k, n in THEMES:
@@ -346,6 +393,7 @@ class Win(W.QMainWindow):
         self.l_zoom = W.QLabel(alignment=Qt.AlignmentFlag.AlignCenter, minimumWidth=52)
         tb.addWidget(self.l_zoom)
         put('plus', 'fit', 'bottom')
+        put(None, 'plates')
         gap = W.QWidget()
         gap.setSizePolicy(W.QSizePolicy.Policy.Expanding, W.QSizePolicy.Policy.Preferred)
         tb.addWidget(gap)
@@ -397,27 +445,51 @@ class Win(W.QMainWindow):
 
         # справа: цвет, шрифты, шкала и подписи
         right, lay = panel(372)
-        lay.addWidget(label('Цвет', 'head'))
+        def knob(name, main=False, check=False):
+            """Кнопка команды: повторяет её доступность, нажатость и подсказку."""
+            a, k = A[name], W.QPushButton(A[name].text())
+            if main: k.setObjectName('main')
+            k.setCheckable(check)
+            k.clicked.connect(a.trigger)
+
+            def sync():
+                k.setEnabled(a.isEnabled()); k.setChecked(a.isChecked()); k.setToolTip(a.toolTip())
+            a.changed.connect(sync)
+            return k
+
+        def part(name):
+            f = Fold(self, name)
+            if lay.count(): lay.addWidget(W.QFrame(objectName='line'))
+            lay.addWidget(f)
+            return f.lay
+        p = part('Цвет')
         self.l_rgb = label()
-        lay.addWidget(self.l_rgb)
         self.cb_prof = Combo()
         self.cb_prof.addItems(list(self.profiles))
         self.cb_prof.setCurrentText(self.cfg['profile'] or '')
         self.cb_prof.setToolTip('Профиль для этого файла. Профиль по умолчанию выбирается в настройках')
-        lay.addWidget(self.cb_prof)
-        self.b_cmyk = push('Перевести RGB в CMYK', self.do_cmyk, True, 'Перевести RGB в выбранный профиль и убрать ICC-метки')
-        lay.addWidget(self.b_cmyk)
-        lay.addWidget(W.QFrame(objectName='line'))
-        lay.addWidget(label('Шрифты', 'head'))
+        self.b_cmyk = knob('cmyk', True)
+        for w in (self.l_rgb, self.cb_prof, self.b_cmyk): p.addWidget(w)
+        p.addLayout(row(knob('rgb', check=True), knob('over')))
+        p = part('Краски')
+        p.addWidget(knob('plates', check=True))
+        self.inks = W.QTreeWidget(headerHidden=True, rootIsDecorated=False, columnCount=2)
+        self.inks.header().setStretchLastSection(False)
+        self.inks.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
+        self.inks.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.inks.setToolTip('Галочка показывает и прячет краску. Двойной щелчок: только эта краска')
+        self.inks.itemChanged.connect(self.ink_toggled)
+        self.inks.itemDoubleClicked.connect(self.ink_solo)
+        self.l_sum = label('', 'muted')
+        self.b_all = push('Все краски', lambda: self.ink_set(set()))
+        for w in (self.inks, self.l_sum, self.b_all): p.addWidget(w)
+        p = part('Шрифты')
         self.l_font = label()
-        lay.addWidget(self.l_font)
-        self.b_embed = push('Встроить', lambda: self.do(dict(do='embed')), False, 'Встроить недостающие шрифты из Windows, если ширина букв совпадает')
-        self.b_subset = push('Subset', lambda: self.do(dict(do='subset')), False, 'Оставить во встроенных шрифтах только использованные буквы')
-        lay.addLayout(row(self.b_embed, self.b_subset))
-        lay.addWidget(W.QFrame(objectName='line'))
-        lay.addWidget(label('Шкала и подписи', 'head'))
-        self.b_marks = push('Поставить набор', self.put_marks, True, 'Поставить всё, что отмечено в настройках')
-        self.b_clear = push('Убрать всё', self.clear_marks)
+        p.addWidget(self.l_font)
+        self.b_embed, self.b_subset = knob('embed'), knob('subset')
+        p.addLayout(row(self.b_embed, self.b_subset))
+        outer, lay = lay, part('Шкала и подписи')
+        self.b_marks, self.b_clear = knob('marks', True), knob('clear')
         lay.addLayout(row(self.b_marks, self.b_clear))
         self.list = W.QListWidget(minimumHeight=120)
         self.list.currentRowChanged.connect(lambda r: 0 <= r < len(self.els) and self.select(self.els[r]))
@@ -429,7 +501,7 @@ class Win(W.QMainWindow):
         self.props.setLayout(W.QVBoxLayout())
         self.props.layout().setContentsMargins(0, 4, 0, 0)
         lay.addWidget(self.props)
-        lay.addStretch()
+        outer.addStretch()
 
         sp = W.QSplitter()
         for w in (left, self.view, right): sp.addWidget(w)
@@ -452,12 +524,22 @@ class Win(W.QMainWindow):
     def look(self):
         """Применить тему, шрифт и размер."""
         theme.apply(W.QApplication.instance(), self.cfg['theme'], self.cfg['ui_font'], self.cfg['ui_size'])
+        self.set_keys()
         for a in self.acts.values():
             if a.pic: a.setIcon(theme.icon(a.pic))
         for k, a in self.a_theme.items(): a.setChecked(k == self.cfg['theme'])
         self.view.setBackgroundBrush(QColor(theme.now['canvas']))
         big = self.cfg['ui_size'] + 6
         self.hint.setStyleSheet(f'color:{theme.now["text"]};font-size:{big}pt;background:transparent')
+
+    def set_keys(self):
+        """Горячие клавиши: свои из настроек или исходные."""
+        for k, a in self.acts.items():
+            mine = self.cfg['keys'].get(k)
+            keys = a.keys if mine is None else [mine] if mine else []
+            a.setShortcuts([QKeySequence(x) for x in keys])
+            a.hint = f' ({keys[0]})' if keys else ''
+            a.setToolTip(a.tip + a.hint)
 
     def option(self, **k):
         self.cfg.put(**k)
@@ -484,7 +566,7 @@ class Win(W.QMainWindow):
         A['undo'].setEnabled(free and self.pos > 0)
         A['redo'].setEnabled(free and self.pos < len(self.hist) - 1)
         A['undo'].setText('Отменить: ' + self.hist[self.pos]['label'] if self.pos else 'Отменить')
-        A['undo'].setToolTip(A['undo'].text() + ' (Ctrl+Z)')
+        A['undo'].setToolTip(A['undo'].text() + A['undo'].hint)
         A['prev'].setEnabled(self.page > 0)
         A['next'].setEnabled(self.page < n - 1)
         for k in ('fit', 'bottom', 'plus', 'minus'): A[k].setEnabled(on)
@@ -494,12 +576,17 @@ class Win(W.QMainWindow):
         self.hint.setVisible(not on)
         self.hint.setGeometry(self.view.rect())
         for b in self.tools: b.setEnabled(free)
-        self.b_marks.setEnabled(on)
-        self.b_clear.setEnabled(bool(self.on))
+        A['marks'].setEnabled(on)
+        A['clear'].setEnabled(bool(self.on))
         i = self.info
-        self.b_cmyk.setEnabled(bool(free and i and i['needs'] and self.profiles))
-        self.b_embed.setEnabled(bool(free and i and i['fonts']['missing']))
-        self.b_subset.setEnabled(bool(free and i and i['fonts']['full']))
+        A['cmyk'].setEnabled(bool(free and i and i['needs'] and self.profiles))
+        A['rgb'].setEnabled(bool(on and i and i['rgb']))
+        A['plates'].setEnabled(on)
+        A['over'].setEnabled(free)
+        A['embed'].setEnabled(bool(free and i and i['fonts']['missing']))
+        A['subset'].setEnabled(bool(free and i and i['fonts']['full']))
+        for k in ('rgb', 'plates'): A[k].setChecked(self.mode == k)
+        self.fill_inks()
         if not on:
             say(self.l_rgb, 'Откройте файл, программа проверит его на RGB.', 'muted')
             say(self.l_font, 'Здесь будет видно, все ли шрифты встроены.', 'muted')
@@ -509,7 +596,7 @@ class Win(W.QMainWindow):
             say(self.l_font, 'Проверяю…' if self.busy else 'Файл не проверен.', 'muted')
         else:
             t = 'RGB нет.' if not i['needs'] else ('Есть RGB: ' if i['rgb'] else 'RGB нет. Найдено: ') + i['text'] + '.'
-            if i['spots']: t += '\nПантоны: ' + ', '.join(i['spots']) + '.'
+            t += '\nПантоны: ' + ', '.join(i['spots']) + '.' if i['spots'] else '\nПантонов нет.'
             say(self.l_rgb, t, 'ok' if not i['needs'] else 'bad' if i['rgb'] else 'warn')
             f = i['fonts']
             if f['missing']: say(self.l_font, f'Не встроены: {", ".join(f["missing"])}.', 'bad')
@@ -536,13 +623,22 @@ class Win(W.QMainWindow):
         for b in self.store.items:
             if not b.get('hidden') and all(t in (b['group'] + ' ' + b['name']).lower() for t in find):
                 groups.setdefault(b['group'], []).append(b)
+        for a in getattr(self, 'hot', []): self.removeAction(a); a.deleteLater()
+        self.hot = []
+        for b in self.store.items:
+            if b.get('key') and not buttons.problem(b):
+                a = QAction(self)
+                a.setShortcut(QKeySequence(b['key']))
+                a.triggered.connect(lambda *_, b=b: self.do(dict(do='quite', name=b['name'], steps=b['steps'])))
+                self.addAction(a)
+                self.hot.append(a)
         for g, bs in groups.items():
-            box = W.QWidget()
-            grid = W.QGridLayout(box)
+            box = Fold(self, g, len(bs), bool(find))
+            grid = W.QGridLayout()
+            box.lay.addLayout(grid)
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setSpacing(4)
             for c in range(6): grid.setColumnStretch(c, 1)
-            grid.addWidget(label(g, 'head'), 0, 0, 1, 6)
             lines, fm = [[]], self.fontMetrics()
             for b in bs:
                 need = fm.horizontalAdvance(b['name']) + 20
@@ -555,7 +651,7 @@ class Win(W.QMainWindow):
                     if span == 3 and len(line) == 1: span = 6
                     t = Tool(b['name'])
                     why = buttons.problem(b)
-                    t.setToolTip(explain(b) if not why else f'{b["name"]}\nНе поддерживается: {why}')
+                    t.setToolTip(explain(b) + (f'\nКлавиши: {b["key"]}' if b.get('key') else '') if not why else f'{b["name"]}\nНе поддерживается: {why}')
                     t.clicked.connect(lambda *_, b=b: self.do(dict(do='quite', name=b['name'], steps=b['steps'])))
                     if not why: self.tools.append(t)
                     else: t.setEnabled(False)
@@ -606,6 +702,7 @@ class Win(W.QMainWindow):
             return W.QMessageBox.warning(self, APP, f'Не удалось открыть файл: {e}')
         W.QApplication.restoreOverrideCursor()
         self.path, self.page, self.fitted, self.on, self.infos, self.cur = path, 0, True, set(), {}, None
+        self.mode, self.ink_off = None, set()
         self.load(work)
         self.space.clear(keep=(work,))
         self.hist, self.pos = [], 0
@@ -618,7 +715,7 @@ class Win(W.QMainWindow):
         self.show_props()
         self.show_page()
         if self.cfg['start'] == 'marks': self.zoom_bottom()
-        self.send('look', src=work)
+        self.send('look', src=work, first=True)
 
     def load(self, work):
         """Показывать этот рабочий файл."""
@@ -628,7 +725,8 @@ class Win(W.QMainWindow):
 
     def unload(self):
         self.scene.clear()
-        self.items, self.patch = {}, None
+        self.items, self.patch, self.cover, self.fine = {}, None, None, None
+        self.drop_extra()
         if self.doc is not None: self.doc.close(); self.pike.close()
         self.work = self.doc = self.pike = None
 
@@ -663,6 +761,7 @@ class Win(W.QMainWindow):
         self.pos = len(self.hist) - 1
         self.last = (tag, time.time())
         self.update_state()
+        if self.mode: self.again.start()
 
     def step(self, d):
         if self.busy or not 0 <= self.pos + d < len(self.hist): return
@@ -703,6 +802,9 @@ class Win(W.QMainWindow):
     def stem(self):
         return os.path.splitext(os.path.basename(self.path))[0]
 
+    def do_over(self):
+        self.do(dict(do='over', least=self.cfg['over'] / 100))
+
     def do_cmyk(self):
         self.do(dict(do='cmyk', profile=self.profiles.get(self.cb_prof.currentText()), black=self.cfg['black'] / 100))
 
@@ -721,10 +823,160 @@ class Win(W.QMainWindow):
         self.fill_list()
         self.push('Убраны шкала и подписи')
 
+    # ---- цветоделение и поиск RGB ----
+    def set_mode(self, mode):
+        """Включить показ или, если он уже включён, вернуть обычный вид."""
+        self.mode = None if mode == self.mode or self.doc is None else mode
+        self.drop_extra()
+        for it in self.items.values(): it.setVisible(self.mode != 'plates')
+        self.update_state()
+        self.refresh()
+
+    def drop_extra(self):
+        for it in (self.cover, self.fine):
+            if it is not None: self.scene.removeItem(it)
+        self.cover = self.fine = None
+        if self.extra and self.extra[0][0] == 'plates': self.extra[1].close()
+        self.extra = None
+
+    def refresh(self):
+        """Посчитать показ для этой страницы, если он ещё не посчитан."""
+        if not self.mode or self.doc is None: return
+        key = (self.mode, self.work, self.page, self.mark()[1] if self.mode == 'plates' else '')
+        if self.extra and self.extra[0] == key: return self.paint_extra()
+        if self.busy or self.batch: return self.again.start()
+        self.drop_extra()
+        self.update_state()
+        k = dict(src=self.work, page=self.page, dst=self.space.new(), key=key)
+        if self.mode == 'plates':
+            k.update(count=len(self.doc), name=self.stem(), elements=[copy.deepcopy(e) for e in self.els if e['id'] in self.on],
+                     profile=self.profiles.get(self.cb_prof.currentText()))
+        self.send(self.mode, **k)
+
+    def got_extra(self, job, res):
+        """Рабочий процесс посчитал страницу."""
+        now = self.mode and (self.mode, self.work, self.page, self.mark()[1] if self.mode == 'plates' else '')
+        if job['key'] != now: return self.refresh()
+        self.drop_extra()
+        if self.mode == 'plates':
+            self.extra = job['key'], seps.Plates(job['dst'], job['profile'], res)
+        else:
+            self.extra = job['key'], job['dst']
+            if not res: self.statusBar().showMessage('На этой странице видимого RGB нет', 6000)
+        self.paint_extra()
+        self.update_state()
+
+    def paint_extra(self):
+        if self.cover is not None: self.scene.removeItem(self.cover)
+        w, h = self.size_pt
+        if self.mode == 'rgb':
+            pm = QPixmap(self.extra[1], 'PNG')
+        else:
+            pl = self.extra[1]
+            self.flat = pl.planes(min(1800 / max(w, h), 3))[0]
+            pm = self.plates_pix(self.flat)
+        self.cover = W.QGraphicsPixmapItem(pm, self.sheet)
+        self.cover.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.cover.setTransform(QTransform.fromScale(w / pm.width(), h / pm.height()))
+        self.cover.setZValue(500)
+        self.cover.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.paint_plates(False)
+        self.sharp.start()
+
+    def plates_pix(self, a):
+        pic = np.ascontiguousarray(self.extra[1].picture(a, set(self.extra[1].names) - self.ink_off))
+        return QPixmap.fromImage(QImage(pic.data, pic.shape[1], pic.shape[0], pic.shape[1] * 3, QImage.Format.Format_RGB888).copy())
+
+    def paint_plates(self, on):
+        """Видимая часть форм под текущее увеличение."""
+        if self.fine is not None:
+            self.scene.removeItem(self.fine)
+            self.fine = None
+        if not on or self.mode != 'plates' or not self.extra or self.cover is None: return
+        z = self.view.transform().m11() * self.devicePixelRatioF()
+        vis = self.view.mapToScene(self.view.viewport().rect()).boundingRect() & self.sheet.rect()
+        if z <= min(1800 / max(self.size_pt), 3) or vis.isEmpty(): return
+        a, (x, y) = self.extra[1].planes(z, (vis.left(), vis.top(), vis.right(), vis.bottom()))
+        self.fine = W.QGraphicsPixmapItem(self.plates_pix(a), self.sheet)
+        self.fine.setPos(x / z, y / z)
+        self.fine.setScale(1 / z)
+        self.fine.setZValue(501)
+        self.fine.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+    def ink_names(self):
+        if self.mode == 'plates' and self.extra: return self.extra[1].names
+        return seps.PROCESS + (self.info['spots'] if self.info else [])
+
+    def fill_inks(self):
+        names = self.ink_names() if self.doc is not None else []
+        now = [(n, n not in self.ink_off) for n in names]
+        self.inks.setEnabled(self.mode == 'plates')
+        self.b_all.setEnabled(self.mode == 'plates' and bool(self.ink_off))
+        say(self.l_sum, 'Наведите мышку на лист: проценты и сумма красок.' if self.mode == 'plates' else
+            'Включите цветоделение, чтобы смотреть краски по одной.' if names else 'Здесь будут краски файла и пантоны.', 'muted')
+        self.inks.setVisible(bool(names))
+        if now == getattr(self, 'ink_shown', None): return
+        self.ink_shown = now
+        self.inks.blockSignals(True)
+        self.inks.clear()
+        paint = dict(Cyan='#00a0e0', Magenta='#e0007a', Yellow='#ffe600', Black='#111111')
+        for n, on in now:
+            i = W.QTreeWidgetItem(self.inks, [n, ''])
+            i.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            i.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+            i.setTextAlignment(1, Qt.AlignmentFlag.AlignRight)
+            c = self.extra[1].rgb.get(n) if self.mode == 'plates' and self.extra else None
+            pm = QPixmap(12, 12)
+            pm.fill(QColor(paint.get(n) or (QColor(*map(int, c)) if c is not None else '#888888')))
+            i.setIcon(0, QIcon(pm))
+        self.inks.setColumnWidth(1, 60)
+        self.inks.setFixedHeight(min(240, max(1, len(now)) * max(20, self.inks.sizeHintForRow(0)) + 6))
+        self.inks.blockSignals(False)
+
+    def ink_set(self, off):
+        self.ink_off = off
+        self.fill_inks()
+        if self.mode == 'plates' and self.extra: self.paint_extra()
+
+    def ink_toggled(self, i, _):
+        n = i.text(0)
+        off = set(self.ink_off)
+        (off.discard if i.checkState(0) == Qt.CheckState.Checked else off.add)(n)
+        QTimer.singleShot(0, lambda: self.ink_set(off))
+
+    def ink_solo(self, i, _):
+        n = i.text(0)
+        QTimer.singleShot(0, lambda: self.ink_set(set(self.ink_names()) - {n}))
+
+    def probe(self, p):
+        """Проценты красок под мышкой."""
+        if self.mode != 'plates' or not self.extra or self.cover is None: return
+        a, (w, h) = self.flat, self.size_pt
+        x, y = int(p.x() / w * a.shape[1]), int(p.y() / h * a.shape[0])
+        inside = 0 <= x < a.shape[1] and 0 <= y < a.shape[0]
+        v = [round(int(k) / 2.55) for k in a[y, x]] if inside else None
+        self.inks.blockSignals(True)
+        for k in range(self.inks.topLevelItemCount()): self.inks.topLevelItem(k).setText(1, f'{v[k]} %' if v else '')
+        self.inks.blockSignals(False)
+        if v: self.l_sum.setText(f'Сумма красок: {sum(v)} %')
+
+    def spots_note(self):
+        """Предупреждение о пантонах при открытии."""
+        s = self.info['spots']
+        m = W.QMessageBox(W.QMessageBox.Icon.Warning, APP, f'В файле есть пантоны: {len(s)}', parent=self)
+        m.setInformativeText('\n'.join(s[:15]) + ('\n…' if len(s) > 15 else '') + '\n\nКаждый пантон выйдет отдельной формой.')
+        c = W.QCheckBox('Больше не предупреждать')
+        m.setCheckBox(c)
+        look = m.addButton('Показать краски', W.QMessageBox.ButtonRole.ActionRole)
+        m.setDefaultButton(m.addButton('Понятно', W.QMessageBox.ButtonRole.AcceptRole))
+        m.exec()
+        if c.isChecked(): self.cfg.put(warn_spots=False)
+        if m.clickedButton() is look: self.set_mode('plates')
+
     # ---- показ ----
     def show_page(self):
         self.scene.clear()
-        self.items, self.patch = {}, None
+        self.items, self.patch, self.cover, self.fine = {}, None, None, None
         pg = self.doc[self.page]
         r = pg.rect
         self.size_pt = (r.width, r.height)
@@ -742,6 +994,7 @@ class Win(W.QMainWindow):
         self.scene.setSceneRect(-m, -m, r.width + 2 * m, r.height + 2 * m)
         self.draw_all()
         if self.fitted: self.fit()
+        if self.mode: self.refresh()
 
     @staticmethod
     def pix(p):
@@ -784,6 +1037,7 @@ class Win(W.QMainWindow):
             self.patch.setPos(pm.x / z, pm.y / z)
             self.patch.setScale(1 / z)
             self.patch.setZValue(.5)
+        self.paint_plates(True)
         for it in self.items.values():
             if abs(it.z - self.item_zoom(it.size)) > it.z * .2: self.paint_item(it)
 
@@ -833,6 +1087,7 @@ class Win(W.QMainWindow):
         it.pdf, it.size = fitz.open('pdf', b.getvalue()), (ew, eh)
         it.setZValue(1 + self.els.index(el))
         self.items[el['id']] = it
+        it.setVisible(self.mode != 'plates')
         self.paint_item(it)
         x, y = marks.position(el, it.size, self.size_pt)
         it.setPos(x, self.size_pt[1] - y - eh)
@@ -1049,7 +1304,7 @@ class Win(W.QMainWindow):
         self.job = dict(k, do=do, id=self.jid)
         self.busy = True
         self.bar.setRange(0, 0); self.bar.show(); self.b_stop.show()
-        self.statusBar().showMessage(dict(look='Проверяю файл…', act='Выполняю…', save='Записываю…')[do])
+        self.statusBar().showMessage(dict(look='Проверяю файл…', act='Выполняю…', save='Записываю…', plates='Считаю краски…', rgb='Ищу RGB…')[do])
         self.conn.send(self.job)
         self.update_state()
 
@@ -1240,6 +1495,10 @@ class Win(W.QMainWindow):
             else:
                 self.batch['bad'].append(f'{name}: {res}')
             return self.next_file()
+        if not good and job['do'] in ('plates', 'rgb'):
+            self.set_mode(None)
+            return W.QMessageBox.warning(self, APP, 'Показать не удалось: ' + res)
+        if job['do'] in ('plates', 'rgb'): return self.got_extra(job, res)
         if not good:
             return W.QMessageBox.warning(self, APP, {'look': 'Проверить файл не удалось: ', 'act': 'Файл не изменён: ',
                                                      'save': 'Не удалось сохранить: '}[job['do']] + res)
@@ -1261,6 +1520,9 @@ class Win(W.QMainWindow):
         for el in self.els:
             if el['type'] == 'seps': self.draw(el)
         self.update_state()
+        if job.get('first'):
+            if self.info['spots'] and self.cfg['warn_spots']: self.spots_note()
+            if self.cfg['over_auto'] and self.doc is not None and not self.busy: self.do_over()
 
     def tell(self, text, target, loud=False):
         """Файл записан: показать, открыть или промолчать, как выбрано в настройках."""
@@ -1290,6 +1552,8 @@ class Win(W.QMainWindow):
 def start(args):
     app = W.QApplication(sys.argv[:1])
     app.setStyle('Fusion')
+    app.tr_ru = QTranslator()                         # «Да», «Нет» и другие надписи самого Qt
+    if app.tr_ru.load('qtbase_ru', QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)): app.installTranslator(app.tr_ru)
     app.setWindowIcon(QIcon(os.path.join(marks.ASSETS, 'icon.png')))
     win = Win()
     win.show()

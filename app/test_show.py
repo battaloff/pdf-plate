@@ -1,0 +1,78 @@
+"""Проверка показа красок, RGB, оверпринта, групп и горячих клавиш: python test_show.py [pdf] [папка снимков]"""
+import os, sys, time, tempfile, json
+if __name__ == '__main__':
+    home = os.environ['PLATEMARKS_HOME'] = tempfile.mkdtemp(); os.environ['PLATEMARKS_QUITE'] = tempfile.mkdtemp()
+    out = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp()
+    if len(sys.argv) > 1: src = os.path.abspath(sys.argv[1])
+    else:                                             # свой образец: RGB-плашка и текст невстроенным шрифтом
+        import fitz
+        src = os.path.join(out, 'образец.pdf'); d = fitz.open(); p = d.new_page(width=600, height=400)
+        p.draw_rect((20, 20, 60, 60), color=None, fill=(1, 0, 0)); p.insert_text((20, 300), 'RGB'); d.new_page(width=600, height=400); d.save(src); d.close()
+    before = open(src, 'rb').read(); sys.argv = sys.argv[:1]
+    import buttons
+    size = buttons.size_button('700-500', 700, 500); bad_b = dict(group='СВОИ', name='чужая', steps=[dict(cmd='Booklet', p={})])
+    buttons.Store(home).change([size, bad_b])
+    json.dump(dict(to_cmyk=True, tray_told=True, black=20, elements=__import__('marks').default_elements()), open(os.path.join(home, 'settings.json'), 'w'))   # настройки 1.2.0
+    import app as A
+    from PyQt6 import QtWidgets as W
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtTest import QTest
+    import pikepdf
+    q, w = A.main()
+    import settings as S, window as V, marks
+    fails, said, asked = [], [], []
+
+    def ok(n, c, i=''):
+        print('OK  ' if c else 'FAIL', n, i); c or fails.append(n)
+
+    def wait(cond, t=60):
+        e = time.time() + t
+        while time.time() < e and not cond(): QTest.qWait(30)
+        return cond()
+    ready = lambda: wait(lambda: not w.busy)
+    MB = W.QMessageBox
+    MB.warning = lambda *a: said.append('WARN ' + str(a[2])); MB.information = lambda *a: said.append(str(a[2]))
+    MB.question = lambda *a: (asked.append(a[2]), MB.StandardButton.Yes)[1]
+    mm = lambda: tuple(round(v / marks.MM) for v in w.size_pt)
+    d = tempfile.mkdtemp(); w.open(src); ready()
+    w.saved = w.mark()
+    # краски: пантон, оверпринт, цветоделение, RGB на листе
+    from pikepdf import Array, Dictionary, Name
+    spot = os.path.join(d, 'пантон.pdf'); p = pikepdf.new(); p.add_blank_page(page_size=(600, 400)); p.add_blank_page(page_size=(600, 400))
+    p.pages[0].Resources = Dictionary(ColorSpace=Dictionary(P=Array([Name.Separation, Name('/PANTONE 485 C'), Name.DeviceCMYK, Dictionary(FunctionType=2, Domain=[0, 1], C0=[0] * 4, C1=[0, .95, 1, 0], N=1)])))
+    p.pages[0].Contents = p.make_stream(b'1 0 0 0 k 0 0 600 200 re f /P cs 1 scn 0 200 300 200 re f 0 0 0 1 k 100 50 100 100 re f 1 0 0 rg 400 250 100 100 re f'); p.save(spot); p.close()
+    shown = []; real_note, w.spots_note = w.spots_note, lambda: shown.append(list(w.info['spots']))
+    w.open(spot); ready(); ok('предупреждение о пантонах', shown == [['PANTONE 485 C']])
+    w.cfg['warn_spots'] = False; w.open(spot); ready(); ok('предупреждение отключается', len(shown) == 1); w.spots_note = real_note
+    plate = lambda x, y: [int(round(v / 2.55)) for v in w.flat[int(w.flat.shape[0] * y / 400), int(w.flat.shape[1] * x / 600)]]
+    w.acts['plates'].trigger(); shows = lambda: wait(lambda: not w.busy and w.cover is not None and not w.again.isActive(), 20)
+    ok('цветоделение включилось', shows() and w.extra[1].names[4:] == ['PANTONE 485 C'] and w.acts['plates'].isChecked())
+    ok('краски на своих формах', plate(50, 100) == [0, 0, 0, 0, 100] and plate(50, 300) == [100, 0, 0, 0, 0] and plate(150, 300) == [0, 0, 0, 100, 0], str(plate(150, 300)))
+    w.probe(QPointF(50, 100)); ok('проценты под мышкой', w.inks.topLevelItem(4).text(1) == '100 %' and '100' in w.l_sum.text(), w.l_sum.text())
+    w.ink_solo(w.inks.topLevelItem(4), 0); QTest.qWait(300); im = w.cover.pixmap().toImage(); c = lambda x, y: im.pixelColor(int(im.width() * x / 600), int(im.height() * y / 400)).lightness()
+    ok('одна краска — как плёнка', c(50, 100) == 0 and c(50, 300) == 255 and w.b_all.isEnabled()); w.grab().save(os.path.join(out, 'plates.png')); w.ink_set(set())
+    w.acts['over'].trigger(); ready(); ok('чёрный оверпринт', 'Оверпринт' in w.hist[-1]['label'] and shows() and plate(150, 300) == [100, 0, 0, 100, 0], str(plate(150, 300)))
+    w.put_marks(); QTest.qWait(400); ok('подписи видны на формах', shows() and w.flat[..., 3].sum() > 0 and all(not i.isVisible() for i in w.items.values()))
+    w.zoom_bottom(); w.zoom(4); QTest.qWait(500); ok('крупный вид форм', w.fine is not None); w.fit(); w.go(1); ok('другая страница', shows() and w.extra[0][2] == 1); w.go(-1); shows()
+    w.acts['plates'].trigger(); ok('обычный вид вернулся', w.mode is None and w.cover is None and all(i.isVisible() for i in w.items.values()))
+    w.acts['rgb'].trigger(); ok('RGB подсвечен', shows()); im = w.cover.pixmap().toImage(); at = lambda x, y: im.pixelColor(int(im.width() * x / 600), int(im.height() * y / 400)).red()
+    ok('подсвечено только RGB', at(450, 100) == 255 and at(50, 300) < 60, f'{at(450, 100)} {at(50, 300)}'); w.acts['rgb'].trigger()
+    w.cfg['over_auto'] = True; w.saved = w.mark(); w.open(spot); ready(); QTest.qWait(200); ready(); ok('оверпринт сразу при открытии', len(w.hist) == 2 and w.pos == 1); w.step(-1); ok('и его можно отменить', w.pos == 0); w.cfg['over_auto'] = False
+    # группы и горячие клавиши
+    f = next(x for x in w.findChildren(V.Fold) if x.name == 'СВОИ' and not x.isHidden()); f.head.click(); ok('группа сворачивается', f.body.isHidden() and 'СВОИ' in V.Config.read()['folded']); w.fill_buttons()
+    f = [x for x in w.findChildren(V.Fold) if x.name == 'СВОИ'][-1]; ok('и остаётся свёрнутой', f.body.isHidden()); w.e_find.setText('700'); f = [x for x in w.findChildren(V.Fold) if x.name == 'СВОИ'][-1]; ok('поиск раскрывает', not f.body.isHidden()); w.e_find.clear()
+    w.activateWindow(); w.view.setFocus(); QTest.keySequence(w, V.QKeySequence('Ctrl+Alt+Shift+A')); ok('Ctrl+Alt+Shift+A ставит набор', len(w.on) >= 6, str(len(w.on))); w.step(-1)
+    s = S.Settings(w, 4); s.fill_keys('over'); s.kedit.setKeySequence(V.QKeySequence('Ctrl+Alt+Shift+A')); s.set_key(); ok('занятое сочетание не отдаётся', 'уже занято' in s.l_key.text(), s.l_key.text())
+    s.kedit.setKeySequence(V.QKeySequence('Ctrl+Alt+Shift+B')); s.set_key(); ok('своё сочетание', w.acts['over'].shortcut().toString() == 'Ctrl+Alt+Shift+B' and V.Config.read()['keys'] == {'over': 'Ctrl+Alt+Shift+B'}); s.put_key(None); ok('как было', not w.acts['over'].shortcuts())
+    s.fill_keys(w.store.items[0]); s.kedit.setKeySequence(V.QKeySequence('Ctrl+Alt+Shift+7')); s.set_key(); s.close(); QTest.keySequence(w, V.QKeySequence('Ctrl+Alt+Shift+7')); ready(); ok('клавиши у кнопки размера', w.hist[-1]['label'] == '700-500', w.hist[-1]['label']); w.saved = w.mark()
+    # то же на русской раскладке: настоящее нажатие Windows
+    import ctypes; u = ctypes.windll.user32; u.LoadKeyboardLayoutW.restype = ctypes.c_void_p; ru = u.LoadKeyboardLayoutW('00000419', 0); u.GetKeyboardLayout.restype = ctypes.c_void_p; was = u.GetKeyboardLayout(0)
+    if ru and u.ActivateKeyboardLayout(ctypes.c_void_p(ru), 0):
+        QTest.qWait(50); st = (ctypes.c_ubyte * 256)()
+        for k in (0x10, 0x11, 0x12, 0xA0, 0xA2, 0xA4): st[k] = 0x80
+        n = len(w.on); u.SetKeyboardState(st); u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u.SendMessageW(int(w.winId()), 0x104, 0x41, (1 << 29) | (0x1E << 16) | 1); u.SetKeyboardState((ctypes.c_ubyte * 256)()); QTest.qWait(100)
+        print('    русская раскладка: было', n, 'стало', len(w.on)); u.ActivateKeyboardLayout(ctypes.c_void_p(was), 0)
+    w.saved = w.mark(); w.open(src); ready()
+    ok('исходник цел', open(src, 'rb').read() == before)
+    print('ИТОГ', fails or 'всё прошло'); sys.stdout.flush(); w.saved = w.mark(); w.close(); os._exit(len(fails))

@@ -171,6 +171,27 @@ r = engine.run(one, o, [dict(do='quite', name='700-500', steps=buttons.size_butt
 with F.open(o) as d, pikepdf.open(o) as p:
     f = fonts.summary(d)
     ok('цепочка: размер, CMYK, шрифты, подписи', wh(p) == [700, 500] and not engine.analyze(o)[0].needs and not f['missing'] and not f['full'] and len(r['done']) == 5, str(r))
+# чёрный оверпринт: что берётся и что нет; формы считает seps
+import over, seps
+q = pikepdf.new(); q.add_blank_page(page_size=(600, 100)); p = q.pages[0]
+fm = q.make_stream(b'0 0 30 50 re f', Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 30, 50], Resources=Dictionary())
+bk = Array([Name.Separation, Name.Black, Name.DeviceGray, Dictionary(FunctionType=2, Domain=[0, 1], C0=[1], C1=[0], N=1)])
+p.Resources = Dictionary(XObject=Dictionary(F=fm), ColorSpace=Dictionary(K=bk, G=Array([Name.ICCBased, q.make_stream(b'x', N=1)])))
+want = [(b'0 g', 100, 100), (b'0 0 0 1 k', 100, 100), (b'0 0 0 .98 k', 100, 98), (b'0 0 0 .97 k', 0, 97), (b'.5 0 0 1 k', 50, 100), (b'/G cs 0 sc', 100, 100), (b'.5 sc', 0, 50),
+        (b'/K cs 1 scn', 100, 100), (b'0 0 0 0 k', 0, 0), (b'0 g', 100, 100), (b'0 1 0 0 k', 0, 0)]
+body = b'1 0 0 0 k 0 0 600 100 re f\n'
+for i, (c, _, _) in enumerate(want):
+    body += c + b' %d 10 30 50 re f\n' % (10 + 50 * i) if i < 9 else b'q ' + c + b' 1 0 0 1 %d 10 cm /F Do Q\n' % (10 + 50 * i)
+p.Contents = q.make_stream(body); o1, o2 = os.path.join(T, 'ов1.pdf'), os.path.join(T, 'ов2.pdf'); q.save(o1); q.close()
+r = engine.run(o1, o2, [dict(do='over', least=.98)], 'x'); pl = seps.Plates(o2, PROF, {}); a = pl.planes(1)[0]; pl.close()
+got = [(round(a[60, 25 + 50 * i][0] / 2.55), round(a[60, 25 + 50 * i][3] / 2.55)) for i in range(len(want))]
+ok('чёрный оверпринт', got == [w[1:] for w in want], f'{got} {r["done"]}')
+q = pikepdf.new(); q.add_blank_page(page_size=(100, 100))
+q.pages[0].Resources = Dictionary(ColorSpace=Dictionary({f'/{k}': Array([Name.Separation, Name(f'/PANTONE {k}'), Name.DeviceCMYK, Dictionary(FunctionType=2, Domain=[0, 1], C0=[0] * 4, C1=[0, 1, 0, 0], N=1)]) for k in ('G', 'RGB', 'CMYK', 'I')}))
+q.pages[0].Contents = q.make_stream(b''.join(b'/%s cs 1 scn 0 0 9 9 re f ' % k for k in (b'G', b'RGB', b'CMYK', b'I'))); o = os.path.join(T, 'имена.pdf'); q.save(o); q.close()
+r = engine.analyze(o)[0]; ok('пантоны под именами /G, /RGB, /CMYK, /I', len(r.spots) == 4 and not r.needs, str(r.spots))
+ok('второй раз менять нечего', engine.run(o2, os.path.join(T, 'ов3.pdf'), [dict(do='over', least=.98)], 'x')['done'] == [])
+ok('поиск RGB: доля листа', engine.rgb_mask(o1, 0, os.path.join(T, 'м.png')) == 0 and .0005 < engine.rgb_mask(one, 0, os.path.join(T, 'м.png')) < .02)
 ok('рабочие файлы убраны', not [n for n in os.listdir(T) if n.endswith(('.step', '.part'))])
 if len(sys.argv) > 2:                          # тот же набор через собранный exe
     import subprocess

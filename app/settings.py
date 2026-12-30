@@ -3,6 +3,7 @@ import copy
 import os
 import sys
 from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtGui import QKeySequence
 from PyQt6 import QtWidgets as W
 import buttons
 import convert
@@ -31,6 +32,7 @@ class Settings(W.QDialog):
         self.nav.setFixedWidth(180)
         self.pages = W.QStackedWidget()
         for name, make in (('Вид', self.view), ('Цвет', self.colour), ('Кнопки размеров', self.sizes), ('Шкала и подписи', self.marks),
+                           ('Горячие клавиши', self.keys),
                            ('Сохранение', self.saving), ('Программа', self.program)):
             i = W.QListWidgetItem(name, self.nav)
             i.setSizeHint(QSize(150, self.fontMetrics().height() + 18))
@@ -93,6 +95,17 @@ class Settings(W.QDialog):
         f.addRow('Чёрный RGB → K100, до', s)
         v.addWidget(label('Текст и вектор, где R, G и B не выше этого значения, станут чистым чёрным K=100. '
                           'Для отдельного файла профиль можно сменить в правой панели, на настройку это не влияет.', 'muted'))
+        v.addWidget(W.QFrame(objectName='line'))
+        f = self.form(v)
+        o = Spin(minimum=50, maximum=100, suffix=' % K')
+        o.setValue(int(self.cfg['over']))
+        o.valueChanged.connect(lambda x: self.win.option(over=x))
+        f.addRow('Чёрный оверпринт, от', o)
+        for key, t in (('over_auto', 'Включать чёрный оверпринт сразу при открытии файла'), ('warn_spots', 'Предупреждать о пантонах при открытии файла')):
+            k = W.QCheckBox(t)
+            k.setChecked(bool(self.cfg[key]))
+            k.toggled.connect(lambda x, key=key: self.win.option(**{key: x}))
+            v.addWidget(k)
         if not P:
             v.addWidget(label('CMYK-профили не найдены в Windows.', 'bad'))
         elif not any(p in P for p in convert.GOOD):
@@ -234,6 +247,70 @@ class Settings(W.QDialog):
             self.win.reset()
             self.fill_set()
 
+    # ---- горячие клавиши ----
+    def keys(self, v):
+        v.addWidget(label('Выберите команду и нажмите сочетание. Его можно дать и любой кнопке размера.', 'muted'))
+        self.ktree = W.QTreeWidget(headerHidden=True, rootIsDecorated=False, columnCount=2)
+        self.ktree.header().setStretchLastSection(True)
+        v.addWidget(self.ktree, 1)
+        self.kedit = W.QKeySequenceEdit()
+        self.kedit.setMaximumSequenceLength(1)
+        self.kedit.setClearButtonEnabled(True)
+        self.b_key = push('Назначить', self.set_key, True)
+        v.addLayout(row(self.kedit, self.b_key, push('Убрать', lambda: self.put_key('')), push('Как было', lambda: self.put_key(None))))
+        self.l_key = label('', 'bad')
+        v.addWidget(self.l_key)
+        self.ktree.currentItemChanged.connect(lambda i, _: (self.kedit.setKeySequence(QKeySequence(i.text(1) if i else '')), self.l_key.setText('')))
+        self.fill_keys()
+
+    def fill_keys(self, at=None):
+        self.ktree.clear()
+        q = W.QTreeWidgetItem(self.ktree, ['Команды'])
+        A = self.win.acts
+        for k, a in A.items():
+            i = W.QTreeWidgetItem(q, [a.tip if k in ('undo', 'redo') else a.text().rstrip('…'), a.shortcut().toString()])
+            i.what = k
+            if k == at: self.ktree.setCurrentItem(i)
+        groups = {}
+        for b in self.win.store.items:
+            if buttons.problem(b): continue
+            if b['group'] not in groups: groups[b['group']] = W.QTreeWidgetItem(self.ktree, [b['group']])
+            i = W.QTreeWidgetItem(groups[b['group']], [b['name'], b.get('key', '')])
+            i.what = b
+            if b is at: self.ktree.setCurrentItem(i)
+        for i in [q, *groups.values()]:
+            i.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            i.setExpanded(True)
+        self.ktree.setColumnWidth(0, 330)
+
+    def set_key(self):
+        s = self.kedit.keySequence()
+        if s.isEmpty(): return
+        what = getattr(self.ktree.currentItem(), 'what', None)
+        same = lambda x: x is what or isinstance(x, str) and x == what
+        busy = [a.text() for k, a in self.win.acts.items() if not same(k) and s in a.shortcuts()] + \
+            [b['name'] for b in self.win.store.items if not same(b) and b.get('key') and QKeySequence(b['key']) == s]
+        if busy: return self.l_key.setText(f'{s.toString()} уже занято: «{busy[0]}». Сначала уберите его там.')
+        self.put_key(s.toString())
+
+    def put_key(self, t):
+        """t: сочетание, пусто — без клавиш, None — как было изначально."""
+        what = getattr(self.ktree.currentItem(), 'what', None)
+        if what is None: return self.l_key.setText('Сначала выберите команду в списке.')
+        self.l_key.setText('')
+        if isinstance(what, str):
+            keys = dict(self.cfg['keys'])
+            keys.pop(what, None)
+            if t is not None: keys[what] = t
+            self.cfg.put(keys=keys)
+            self.win.set_keys()
+        else:
+            what.pop('key', None)
+            if t: what['key'] = t
+            self.keep(self.win.store.items)
+            self.win.fill_buttons()
+        self.fill_keys(what)
+
     # ---- сохранение ----
     def saving(self, v):
         f = self.form(v)
@@ -316,7 +393,7 @@ class Batch(W.QDialog):
         f.addRow('Размер', self.size)
         v.addLayout(f)
         self.c = {}
-        for k, t in (('cmyk', 'Перевести RGB в CMYK'), ('embed', 'Встроить недостающие шрифты'), ('subset', 'Subset: только нужные буквы'),
+        for k, t in (('cmyk', 'Перевести RGB в CMYK'), ('over', 'Чёрный оверпринт'), ('embed', 'Встроить недостающие шрифты'), ('subset', 'Subset: только нужные буквы'),
                      ('marks', 'Поставить шкалу и подписи (набор)')):
             self.c[k] = W.QCheckBox(t)
             self.c[k].setChecked(bool(was.get(k)))
@@ -348,6 +425,7 @@ class Batch(W.QDialog):
         acts, b = [], self.size.currentData()
         if b: acts.append(dict(do='quite', name=b['name'], steps=b['steps']))
         if on['cmyk']: acts.append(dict(do='cmyk', profile=w.profiles.get(self.prof.currentText()), black=w.cfg['black'] / 100))
+        if on['over']: acts.append(dict(do='over', least=w.cfg['over'] / 100))
         for k in ('embed', 'subset'):
             if on[k]: acts.append(dict(do=k))
         if on['marks']: acts.append(w.marks_act([copy.deepcopy(e) for e in w.els if e['enabled']], self.prof.currentText()))

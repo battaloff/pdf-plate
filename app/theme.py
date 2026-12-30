@@ -25,6 +25,7 @@ ICONS = {
     'plus': 'M10 2.500a7.500 7.500 0 1 0 0 15a7.500 7.500 0 1 0 0-15M6.500 10h7M10 6.500v7',
     'fit': 'M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4M6.500 7h7v6h-7z',
     'marks': 'M2.500 4h15v12h-15zM2.500 12.500h15M6 12.500V16M9 12.500V16M12 12.500V16M15 12.500V16',
+    'plates': 'M10 2.500l7.500 4-7.500 4-7.500-4zM2.500 10l7.500 4 7.500-4M2.500 13.500l7.500 4 7.500-4',
     'gear': 'M3 6h7M14 6h3M12 4a2 2 0 1 0 0 4a2 2 0 1 0 0-4M3 14h3M10 14h7M8 12a2 2 0 1 0 0 4a2 2 0 1 0 0-4',
 }
 
@@ -53,6 +54,7 @@ QToolBar { border: 0; border-bottom: 1px solid %(border)s; padding: 4px 8px; spa
 QToolBar::separator { width: 1px; background: %(border)s; margin: 4px 6px; }
 QToolBar QToolButton { padding: 5px 7px; border-radius: 4px; color: %(text)s; }
 QToolBar QToolButton:hover { background: %(hover)s; }
+QToolBar QToolButton:checked { background: %(select)s; }
 QToolBar QToolButton:pressed { background: %(press)s; }
 QToolBar QToolButton:disabled { color: %(off)s; }
 QStatusBar { border-top: 1px solid %(border)s; }
@@ -70,12 +72,17 @@ QPushButton:hover { background: %(hover)s; }
 QPushButton:pressed { background: %(press)s; }
 QPushButton:focus { border-color: %(accent2)s; }
 QPushButton:disabled { color: %(off)s; background: transparent; }
+QPushButton:checked { background: %(select)s; border-color: %(accent2)s; }
+QPushButton#fold { background: transparent; border: 0; padding: 4px 0; text-align: left; font-weight: 600; }
+QPushButton#fold:hover { color: %(accent2)s; }
 QPushButton#tool { padding: 5px 6px; }
 QPushButton#main { background: %(accent)s; border-color: %(accent)s; color: white; font-weight: 600; }
 QPushButton#main:hover { background: #0d66d0; }
 QPushButton#main:focus { border-color: %(text)s; }
 QPushButton#main:disabled { background: transparent; border-color: %(border)s; color: %(off)s; }
 QListWidget, QTreeWidget { background: %(field)s; border: 1px solid %(border)s; border-radius: 4px; outline: 0; }
+QTreeWidget::item { padding: 2px 0; }
+QTreeWidget:disabled { color: %(off)s; }
 QListWidget::item { padding: 3px 2px; }
 QListWidget::item:selected, QTreeWidget::item:selected { background: %(select)s; color: %(text)s; }
 QListWidget#nav { border: 0; border-right: 1px solid %(border)s; border-radius: 0; background: %(bar)s; }

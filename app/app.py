@@ -58,6 +58,13 @@ def worker(conn):
             return
         step = lambda i, n: conn.send(('step', job['id'], i, n))
         try:
+            if job['do'] == 'plates':
+                conn.send(('done', job['id'], engine.page_file(job['src'], job['page'], job['count'], job['elements'], job['profile'],
+                                                               job['name'], job['dst'])))
+                continue
+            if job['do'] == 'rgb':
+                conn.send(('done', job['id'], engine.rgb_mask(job['src'], job['page'], job['dst'])))
+                continue
             res = dict(done=[], warnings=[])
             if job['do'] != 'look':
                 res = engine.run(job['src'], job['dst'], job['acts'], job['name'], buttons.Store(HOME).find, job.get('tmp'), step)

@@ -61,11 +61,14 @@ class Store:
         return sorted({re.split(r'[\\/]', q)[-1] for b in self.items for q in paths(b['steps']) if not self.find(q)})
 
     def from_quite(self):
-        """Забрать кнопки заново. Свои кнопки и то, что скрыто, остаются."""
+        """Забрать кнопки заново. Свои кнопки, клавиши и то, что скрыто, остаются."""
         items = read_quite()
         off = {json.dumps(b['steps'], sort_keys=True) for b in self.items if b.get('hidden')}
+        keys = {json.dumps(b['steps'], sort_keys=True): b['key'] for b in self.items if b.get('key')}
         for b in items:
-            if json.dumps(b['steps'], sort_keys=True) in off: b['hidden'] = True
+            k = json.dumps(b['steps'], sort_keys=True)
+            if k in off: b['hidden'] = True
+            if k in keys: b['key'] = keys.pop(k)
         items += [b for b in self.items if b.get('own')]
         t = {local(q): q for b in items for q in paths(b['steps']) if os.path.isfile(q)}
         self.save(items, t)
