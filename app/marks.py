@@ -303,7 +303,7 @@ def stamp_page(pdf, page, number, count, elements, maker, name, inks, depth=0, n
     res = page.obj.get('/Resources') or page.resources
     used = set(res.get('/XObject', Dictionary()).keys())
     for i, el in enumerate(elements):
-        if not el.get('enabled') or not applies(el, number, count):
+        if not applies(el, number, count):
             continue
         made = maker.make(el, ctx)
         if not made:

@@ -82,6 +82,7 @@ QPushButton#main:focus { border-color: %(text)s; }
 QPushButton#main:disabled { background: transparent; border-color: %(border)s; color: %(off)s; }
 QListWidget, QTreeWidget { background: %(field)s; border: 1px solid %(border)s; border-radius: 4px; outline: 0; }
 QTreeWidget::item { padding: 2px 0; }
+QTreeWidget#steps::item { padding: 4px 0; }
 QTreeWidget:disabled { color: %(off)s; }
 QListWidget::item { padding: 3px 2px; }
 QListWidget::item:selected, QTreeWidget::item:selected { background: %(select)s; color: %(text)s; }

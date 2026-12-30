@@ -23,6 +23,7 @@ import buttons
 import convert
 import impose
 import marks
+import rules
 import seps
 import theme
 import updater
@@ -213,10 +214,12 @@ class Config(dict):
     def __init__(self, profiles):
         super().__init__(elements=marks.default_elements(), profile=convert.default_profile(profiles), black=15, theme='system',
                          ui_font='Segoe UI', ui_size=9, suffix='_plate', where='same', folder='', after='ask', start='sheet',
-                         updates=True, recent=[], batch={}, folded=[], keys={}, over=98, over_auto=False, warn_spots=True)
+                         updates=True, recent=[], batch={}, folded=[], keys={}, over=98, over_auto=False, warn_spots=True, actions=[])
         self.update(self.read())
         if self['profile'] not in profiles: self['profile'] = convert.default_profile(profiles)
-        for el in self['elements']: el.setdefault('id', uuid.uuid4().hex)
+        if any('id' not in e for e in self['elements']):
+            for e in self['elements']: e.setdefault('id', uuid.uuid4().hex)
+        self['actions'] = rules.clean(self['actions'])
 
     @staticmethod
     def read():
@@ -281,6 +284,7 @@ class Win(W.QMainWindow):
         self.on, self.hist, self.pos, self.saved, self.infos, self.last = set(), [], 0, None, {}, ('', 0)
         self.queue, self.batch, self.job, self.jid = [], None, None, 0
         self.mode, self.extra, self.cover, self.fine, self.ink_off, self.tools = None, None, None, None, set(), []
+        self.todo, self.trial = [], None              # действия при открытии; куда отдать результат пробы
         self.again = QTimer(self, singleShot=True, interval=250)
         self.again.timeout.connect(self.refresh)
         self.proc = self.conn = None                  # рабочий процесс запускается, когда понадобится
@@ -348,6 +352,7 @@ class Win(W.QMainWindow):
         act('embed', 'Встроить', lambda: self.do(dict(do='embed')), (), 'Встроить недостающие шрифты из Windows, если ширина букв совпадает')
         act('subset', 'Subset', lambda: self.do(dict(do='subset')), (), 'Оставить во встроенных шрифтах только использованные буквы')
         act('marks', 'Поставить набор', self.put_marks, 'Ctrl+Alt+Shift+A', 'Поставить шкалу и подписи, отмеченные в настройках')
+        act('edit', 'Настроить действия…', self.edit_actions, 'Ctrl+E', 'Цепочки шагов с условиями: если RGB, если имя файла…')
         act('clear', 'Убрать всё', self.clear_marks, (), 'Убрать с листа шкалу и подписи')
         self.acts['rgb'].setCheckable(True)
         self.acts['plates'].setCheckable(True)
@@ -360,6 +365,9 @@ class Win(W.QMainWindow):
         for k in ('save', 'batch', None, 'close', 'quit'): m.addAction(A[k]) if k else m.addSeparator()
         m = mb.addMenu('Правка')
         for k in ('undo', 'redo', None, 'cmyk', 'over', 'embed', 'subset', None, 'marks', 'clear', None, 'set'): m.addAction(A[k]) if k else m.addSeparator()
+        self.m_acts = mb.addMenu('Действия')
+        self.m_acts.aboutToShow.connect(self.fill_actions)
+        self.m_acts.addAction(A['edit'])
         m = mb.addMenu('Вид')
         for k in ('fit', 'bottom', 'plus', 'minus', None, 'plates', 'rgb', None, 'prev', 'next', None): m.addAction(A[k]) if k else m.addSeparator()
         t = m.addMenu('Тема')
@@ -496,7 +504,8 @@ class Win(W.QMainWindow):
         self.list.itemChanged.connect(self.toggled)
         lay.addWidget(self.list)
         self.b_del = push('Удалить', self.remove, False, 'Удалить элемент из списка совсем')
-        lay.addLayout(row(push('+ Текст', self.add_text), push('+ Логотип…', self.add_logo), self.b_del))
+        self.b_copy = push('Копия', self.copy_el, False, 'Такой же элемент ещё раз: например, с другим текстом или местом для другого заказчика')
+        lay.addLayout(row(push('+ Текст', self.add_text), push('+ Логотип…', self.add_logo), self.b_copy, self.b_del))
         self.props = W.QWidget()
         self.props.setLayout(W.QVBoxLayout())
         self.props.layout().setContentsMargins(0, 4, 0, 0)
@@ -541,6 +550,11 @@ class Win(W.QMainWindow):
             a.hint = f' ({keys[0]})' if keys else ''
             a.setToolTip(a.tip + a.hint)
 
+    def key_owner(self, s, skip):
+        """Кто уже занял это сочетание: команда, кнопка размера или действие."""
+        return next((a.text().rstrip('…') for k, a in self.acts.items() if k != skip and s in a.shortcuts()), None) or \
+            next((b['name'] for b in self.store.items + self.cfg['actions'] if b is not skip and b.get('key') and QKeySequence(b['key']) == s), None)
+
     def option(self, **k):
         self.cfg.put(**k)
         if k.keys() & {'theme', 'ui_font', 'ui_size'}: self.look()
@@ -549,6 +563,15 @@ class Win(W.QMainWindow):
     def settings(self):
         from settings import Settings
         Settings(self).exec()
+        self.after_dialog()
+
+    def edit_actions(self, name=None):
+        from editor import Editor
+        Editor(self, name).exec()
+        self.trial = None
+        self.after_dialog()
+
+    def after_dialog(self):
         self.fill_buttons()
         self.fill_list()
         self.show_props()
@@ -625,13 +648,17 @@ class Win(W.QMainWindow):
                 groups.setdefault(b['group'], []).append(b)
         for a in getattr(self, 'hot', []): self.removeAction(a); a.deleteLater()
         self.hot = []
-        for b in self.store.items:
-            if b.get('key') and not buttons.problem(b):
+        go = lambda b: self.play(b) if 'auto' in b else self.do(dict(do='quite', name=b['name'], steps=b['steps']))
+        why = lambda b: None if 'auto' in b else buttons.problem(b)
+        for b in self.store.items + self.cfg['actions']:
+            if b.get('key') and not why(b):
                 a = QAction(self)
                 a.setShortcut(QKeySequence(b['key']))
-                a.triggered.connect(lambda *_, b=b: self.do(dict(do='quite', name=b['name'], steps=b['steps'])))
+                a.triggered.connect(lambda *_, b=b: go(b))
                 self.addAction(a)
                 self.hot.append(a)
+        mine = [a for a in self.cfg['actions'] if all(t in ('действия ' + a['name']).lower() for t in find)]
+        if mine or not find: groups = {'Действия': mine, **groups}
         for g, bs in groups.items():
             box = Fold(self, g, len(bs), bool(find))
             grid = W.QGridLayout()
@@ -650,18 +677,45 @@ class Win(W.QMainWindow):
                 for b, span in line:
                     if span == 3 and len(line) == 1: span = 6
                     t = Tool(b['name'])
-                    why = buttons.problem(b)
-                    t.setToolTip(explain(b) + (f'\nКлавиши: {b["key"]}' if b.get('key') else '') if not why else f'{b["name"]}\nНе поддерживается: {why}')
-                    t.clicked.connect(lambda *_, b=b: self.do(dict(do='quite', name=b['name'], steps=b['steps'])))
-                    if not why: self.tools.append(t)
+                    no = why(b)
+                    tip = self.outline(b) if 'auto' in b else explain(b)
+                    t.setToolTip(tip + (f'\nКлавиши: {b["key"]}' if b.get('key') else '') if not no else f'{b["name"]}\nНе поддерживается: {no}')
+                    t.clicked.connect(lambda *_, b=b: go(b))
+                    if 'auto' in b:
+                        t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                        t.customContextMenuRequested.connect(lambda *_, b=b: self.edit_actions(b['name']))
+                    if not no: self.tools.append(t)
                     else: t.setEnabled(False)
                     grid.addWidget(t, y, x, 1, span)
                     x += span
+            if g == 'Действия':
+                box.lay.addWidget(push('Создать действие…' if not self.cfg['actions'] else 'Настроить действия…', self.edit_actions,
+                                       tip='Своя цепочка шагов с условиями: если в файле RGB, если имя начинается на…'))
             self.box.addWidget(box)
-        if not groups:
-            self.box.addWidget(label('Ничего не найдено.' if self.store.items else
+        if not groups or not self.store.items and not find:
+            self.box.addWidget(label('Ничего не найдено.' if find else
                                      'Кнопок размеров пока нет. Их можно взять из Quite Imposing или из файла коллеги: Настройки → Кнопки размеров.', 'muted'))
         for b in self.tools: b.setEnabled(self.doc is not None and not self.busy)
+
+    def outline(self, a):
+        """Действие словами, с отступами."""
+        def walk(nodes, pad):
+            for n in nodes:
+                yield pad + '• ' + rules.describe(n, self.store.items, self.els)
+                if n['do'] == 'if':
+                    yield from walk(n['then'], pad + '     ')
+                    if n['else']:
+                        yield pad + '• Иначе'
+                        yield from walk(n['else'], pad + '     ')
+        return '\n'.join([a['name'], *walk(a['steps'], ''), *(['Запускается сразу при открытии файла'] if a['auto'] else [])])
+
+    def fill_actions(self):
+        self.m_acts.clear()
+        for a in self.cfg['actions']:
+            q = self.m_acts.addAction(a['name'].replace('&', '&&') + ('\t' + a['key'] if a.get('key') else ''), lambda a=a: self.play(a))
+            q.setEnabled(self.doc is not None and not self.busy and not self.batch)
+        if self.cfg['actions']: self.m_acts.addSeparator()
+        self.m_acts.addAction(self.acts['edit'])
 
     def fill_recent(self):
         self.m_recent.clear()
@@ -702,7 +756,7 @@ class Win(W.QMainWindow):
             return W.QMessageBox.warning(self, APP, f'Не удалось открыть файл: {e}')
         W.QApplication.restoreOverrideCursor()
         self.path, self.page, self.fitted, self.on, self.infos, self.cur = path, 0, True, set(), {}, None
-        self.mode, self.ink_off = None, set()
+        self.mode, self.ink_off, self.todo = None, set(), []
         self.load(work)
         self.space.clear(keep=(work,))
         self.hist, self.pos = [], 0
@@ -793,17 +847,38 @@ class Win(W.QMainWindow):
         if m.clickedButton() is y: self.ask_save()    # окно остаётся, пока файл не записан
         return m.clickedButton() is n
 
-    def do(self, act):
+    def do(self, act, auto=False):
         """Изменить файл по кнопке."""
         if self.doc is None or self.busy or self.batch: return
         act.setdefault('name', '')
-        self.send('act', src=self.work, dst=self.space.new(), acts=[act], name=self.stem(), tmp=self.space.dir)
+        self.send('act', src=self.work, dst=self.space.new(), acts=[act], name=self.stem(), tmp=self.space.dir, auto=auto)
 
     def stem(self):
         return os.path.splitext(os.path.basename(self.path))[0]
 
+    def env(self, on, profile=None, **k):
+        """Что нужно знать действию с условиями."""
+        return dict(els=copy.deepcopy(self.els), on=list(on), items=self.store.items, profiles=self.profiles,
+                    profile=self.profiles.get(profile or self.cb_prof.currentText()), black=self.cfg['black'] / 100, **k)
+
+    def play(self, a, auto=False, dry=False):
+        """Выполнить своё действие. auto: само при открытии; dry: проба, файл в окне не меняется."""
+        if self.doc is None or self.busy or self.batch: return
+        act = dict(do='play', name=a['name'], steps=a['steps'], env=self.env([e['id'] for e in self.els if e['id'] in self.on],
+                                                                              folder=os.path.dirname(self.path)))
+        self.send('act', src=self.work, dst=self.space.new(), acts=[act], name=self.stem(), tmp=self.space.dir, auto=auto, dry=dry, title=a['name'])
+
+    def next_todo(self):
+        """Следующее из того, что включено делать сразу при открытии."""
+        if self.todo and self.doc is not None and not self.busy:
+            a = self.todo.pop(0)
+            self.do(a, True) if 'do' in a else self.play(a, True)
+
+    def over_act(self):
+        return dict(do='over', least=self.cfg['over'] / 100)
+
     def do_over(self):
-        self.do(dict(do='over', least=self.cfg['over'] / 100))
+        self.do(self.over_act())
 
     def do_cmyk(self):
         self.do(dict(do='cmyk', profile=self.profiles.get(self.cb_prof.currentText()), black=self.cfg['black'] / 100))
@@ -1151,6 +1226,21 @@ class Win(W.QMainWindow):
         self.cfg.put(elements=self.els)
         self.push('Добавлено: ' + el['name'])
 
+    def copy_el(self):
+        if self.cur is None: return
+        names, k = {e['name'] for e in self.els}, 2
+        base = self.cur['name']
+        while f'{base} ({k})' in names: k += 1
+        self.add(dict(copy.deepcopy(self.cur), name=f'{base} ({k})'))
+
+    def rename(self, name):
+        if not name.strip(): return
+        self.cur['name'] = name.strip()
+        self.list.blockSignals(True)
+        self.list.item(next(k for k, e in enumerate(self.els) if e is self.cur)).setText(self.cur['name'])
+        self.list.blockSignals(False)
+        self.cfg.put(elements=self.els)
+
     def add_text(self):
         self.add(marks.new_text())
 
@@ -1197,6 +1287,7 @@ class Win(W.QMainWindow):
             if w:
                 w.hide(); w.deleteLater()
         self.b_del.setEnabled(self.cur is not None)
+        self.b_copy.setEnabled(self.cur is not None)
         box = W.QWidget()
         lay.addWidget(box)
         f = W.QFormLayout(box)
@@ -1226,7 +1317,10 @@ class Win(W.QMainWindow):
             h.addWidget(a); h.addWidget(b)
             return w
         t = el['type']
-        f.addRow(label(el['name'], 'head'))
+        nm = W.QLineEdit(el['name'])
+        nm.setToolTip('Название в списке. По нему элемент выбирают в действиях')
+        nm.textEdited.connect(self.rename)
+        f.addRow('Название', nm)
         if t == 'text':
             e = W.QPlainTextEdit(el['text'])
             e.setFixedHeight(64)
@@ -1430,7 +1524,7 @@ class Win(W.QMainWindow):
         if self.busy and dst and os.path.exists(dst + '.part'):
             try: os.remove(dst + '.part')
             except OSError: pass
-        self.batch, self.queue = None, []
+        self.batch, self.queue, self.todo = None, [], []
         self.idle()
         self.statusBar().showMessage('Остановлено', 5000)
 
@@ -1483,6 +1577,8 @@ class Win(W.QMainWindow):
         while os.path.exists(dst):
             i += 1
             dst = f'{stem} ({i}).pdf'
+        for a in self.batch['acts']:
+            if a['do'] == 'play': a['env']['folder'] = os.path.dirname(src)
         self.send('save', src=src, dst=dst, acts=self.batch['acts'], name=name, tmp=self.space.dir)
 
     def finished(self, good, res):
@@ -1499,9 +1595,14 @@ class Win(W.QMainWindow):
             self.set_mode(None)
             return W.QMessageBox.warning(self, APP, 'Показать не удалось: ' + res)
         if job['do'] in ('plates', 'rgb'): return self.got_extra(job, res)
+        if job.get('dry'):
+            try: os.remove(job['dst'])
+            except OSError: pass
+            return self.trial(good, res) if self.trial else None
         if not good:
-            return W.QMessageBox.warning(self, APP, {'look': 'Проверить файл не удалось: ', 'act': 'Файл не изменён: ',
+            W.QMessageBox.warning(self, APP, {'look': 'Проверить файл не удалось: ', 'act': 'Файл не изменён: ',
                                                      'save': 'Не удалось сохранить: '}[job['do']] + res)
+            return self.next_todo()
         note = '\n'.join(w[:1].upper() + w[1:] for w in res['warnings'])
         if job['do'] == 'save':
             self.saved = self.saving
@@ -1510,19 +1611,27 @@ class Win(W.QMainWindow):
         new = job['dst'] if res['done'] else job['src']
         self.infos[new] = res['info']
         if job['do'] == 'act':
-            if res['done']:
-                self.load(new)
+            on = self.on if res['on'] is None else set(res['on'])
+            title = job.get('title') or (res['done'] or [''])[0]
+            if res['done'] or on != self.on:
+                self.on = on
+                if res['done']: self.load(new)
                 self.show_page()
-                self.push(res['done'][0])
-                self.statusBar().showMessage('Готово: ' + res['done'][0], 6000)
-            elif not note: note = 'Менять нечего, файл остался как был.'
+                self.fill_list()
+                self.push(title)
+                self.statusBar().showMessage('Готово: ' + title, 6000)
+            elif not note and not job['auto']:
+                note = 'Менять нечего, файл остался как был.' + (f'\n\n«{title}»:\n' + '\n'.join(res['log']) if res['log'] else '')
             if note: W.QMessageBox.information(self, APP, note)
+            self.update_state()
+            return self.next_todo()
         for el in self.els:
             if el['type'] == 'seps': self.draw(el)
         self.update_state()
         if job.get('first'):
             if self.info['spots'] and self.cfg['warn_spots']: self.spots_note()
-            if self.cfg['over_auto'] and self.doc is not None and not self.busy: self.do_over()
+            self.todo = ([self.over_act()] if self.cfg['over_auto'] else []) + [a for a in self.cfg['actions'] if a['auto']]
+            self.next_todo()
 
     def tell(self, text, target, loud=False):
         """Файл записан: показать, открыть или промолчать, как выбрано в настройках."""

@@ -11,6 +11,7 @@ import impose
 import marks
 import numpy as np
 import over
+import rules
 from PIL import Image
 
 
@@ -115,27 +116,90 @@ def one(act, src, dst, name, find, progress):
         doc.close()
 
 
+class Run:
+    """Действия по порядку: файл переходит от шага к шагу, разметка копится и ставится последней."""
+    def __init__(self, src, name, find, tmp, progress):
+        self.cur, self.name, self.find, self.tmp, self.progress = src, name, find, tmp, progress
+        self.done, self.warn, self.log, self.on, self.made, self.known = [], [], [], None, [], {}
+
+    def warned(self, ws):
+        self.warn += [x for x in ws if x not in self.warn]
+
+    def act(self, a):
+        t = os.path.join(self.tmp, f'{os.getpid()}-{len(self.made)}.step')
+        self.made.append(t)
+        d, w = one(a, self.cur, t, self.name, self.find, self.progress)
+        self.warned(w)
+        if d:
+            self.done.append(d)
+            self.cur = t
+            keep = {'over': ('rgb', 'needs', 'spots', 'nspots', 'ink', 'fonts', 'pages', 'width', 'height'), 'embed': ('rgb', 'needs', 'spots', 'nspots', 'ink')}
+            self.known = {k: v for k, v in self.known.items() if k in keep.get({'subset': 'embed'}.get(a['do'], a['do']), ())}
+        return d
+
+    def fact(self, k):
+        """Признак файла, какой он сейчас, после уже сделанных шагов."""
+        if k == 'name': return self.name
+        if k == 'folder': return self.env['folder']
+        f = self.known
+        if k in ('rgb', 'needs', 'spots', 'nspots', 'ink') and 'rgb' not in f:
+            rep, inks = analyze(self.cur, self.progress)
+            f.update(rgb=rep.has_rgb, needs=rep.needs, spots=rep.spots, nspots=len(rep.spots), ink=sorted({n for p in inks for n in p} | set(rep.spots)))
+        elif k not in f:
+            with fitz.open(self.cur) as d:
+                r = d[0].rect
+                f.update(pages=len(d), width=r.width / marks.MM, height=r.height / marks.MM)
+                if k == 'fonts': f['fonts'] = fonts.summary(d)['missing']
+        return f[k]
+
+    def walk(self, nodes):
+        e = self.env
+        for a in nodes:
+            do, text = a['do'], rules.describe(a, e['items'], e['els'])
+            if do == 'if':
+                yes = rules.answer(a, self.fact)
+                self.log.append(f'{text}: {"да" if yes else "нет"}')
+                self.walk(a['then'] if yes else a['else'])
+                continue
+            if do == 'stop': raise PdfError(a['text'].strip())
+            if do == 'say': self.warned([a['text'].strip()])
+            elif do == 'put':
+                self.on += [m['id'] for m in rules.find_marks(a, e['els'])[0] if m['id'] not in self.on]
+            elif do == 'unput': self.on = []
+            else:
+                if do == 'size':
+                    b = rules.find_button(a, e['items'])
+                    a = dict(do='quite', name=b['name'], steps=b['steps'])
+                elif do == 'cmyk': a = dict(do='cmyk', profile=e['profiles'][a['profile']] if a['profile'] else e['profile'], black=e['black'])
+                elif do == 'over': a = dict(do='over', least=a['least'] / 100)
+                if do == 'cmyk' and not self.fact('needs') or not self.act(a): text += ' (менять нечего)'
+            self.log.append(text)
+
+    def play(self, a):
+        """Действие с условиями. env: els, on, items, profiles, profile, black, folder, burn."""
+        self.env = e = a['env']
+        why = rules.trouble(a['steps'], e['items'], e['els'], e['profiles'])
+        if why: raise PdfError(f'действие «{a["name"]}»: {why}.')
+        self.on = list(e['on'])
+        self.walk(a['steps'])
+        if e.get('burn') and self.on:                  # пакет: шкала и подписи пишутся в файл, в окне они остаются подвижными
+            self.act(dict(do='marks', elements=[m for m in e['els'] if m['id'] in self.on], profile=e['profile']))
+
+
 def run(src, dst, acts, name, find=lambda p: None, tmp=None, progress=None):
-    """Действия по порядку, результат в dst. Рабочие файлы лежат в tmp. Возвращает dict(done, warnings)."""
+    """Действия по порядку, результат в dst. Рабочие файлы лежат в tmp. Возвращает dict(done, warnings, log, on)."""
     if os.path.abspath(src).lower() == os.path.abspath(dst).lower():
         raise PdfError('Нельзя записать результат поверх исходного файла. Выберите другое имя.')
-    progress = progress or (lambda *a: None)
-    done, warn, cur, made = [], [], src, []
+    r = Run(src, name, find, tmp or os.path.dirname(dst), progress or (lambda *a: None))
     try:
-        for i, a in enumerate(acts):
-            t = os.path.join(tmp or os.path.dirname(dst), f'{os.getpid()}-{i}.step')
-            made.append(t)
-            d, w = one(a, cur, t, name, find, progress)
-            warn += [x for x in w if x not in warn]
-            if d:
-                done.append(d)
-                cur = t
-        shutil.copyfile(cur, dst + '.part')
+        for a in acts:
+            (r.play if a['do'] == 'play' else r.act)(a)
+        shutil.copyfile(r.cur, dst + '.part')
         os.replace(dst + '.part', dst)
     finally:
-        for t in made + [dst + '.part']:
+        for t in r.made + [dst + '.part']:
             if os.path.exists(t): os.remove(t)
-    return dict(done=done, warnings=warn)
+    return dict(done=r.done, warnings=r.warn, log=r.log, on=r.on)
 
 
 # ---------- показ: формы и места с RGB ----------

@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [test_engine.py, test_app.py, test_show.py]
+        suite: [test_engine.py, test_app.py, test_show.py, test_actions.py]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

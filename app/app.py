@@ -68,7 +68,7 @@ def worker(conn):
             res = dict(done=[], warnings=[])
             if job['do'] != 'look':
                 res = engine.run(job['src'], job['dst'], job['acts'], job['name'], buttons.Store(HOME).find, job.get('tmp'), step)
-            if job['do'] != 'save':
+            if job['do'] != 'save' and not job.get('dry'):
                 res['info'] = look(job['dst'] if res['done'] else job['src'], step)
             conn.send(('done', job['id'], res))
         except Exception as e:

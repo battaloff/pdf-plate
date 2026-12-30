@@ -7,6 +7,7 @@ from PyQt6.QtGui import QKeySequence
 from PyQt6 import QtWidgets as W
 import buttons
 import convert
+import rules
 from version import VERSION
 from window import APP, THEMES, Combo, DSpin, FontCombo, Spin, explain, label, push, row
 
@@ -249,7 +250,7 @@ class Settings(W.QDialog):
 
     # ---- горячие клавиши ----
     def keys(self, v):
-        v.addWidget(label('Выберите команду и нажмите сочетание. Его можно дать и любой кнопке размера.', 'muted'))
+        v.addWidget(label('Выберите команду и нажмите сочетание. Его можно дать и действию, и любой кнопке размера.', 'muted'))
         self.ktree = W.QTreeWidget(headerHidden=True, rootIsDecorated=False, columnCount=2)
         self.ktree.header().setStretchLastSection(True)
         v.addWidget(self.ktree, 1)
@@ -272,10 +273,11 @@ class Settings(W.QDialog):
             i.what = k
             if k == at: self.ktree.setCurrentItem(i)
         groups = {}
-        for b in self.win.store.items:
-            if buttons.problem(b): continue
-            if b['group'] not in groups: groups[b['group']] = W.QTreeWidgetItem(self.ktree, [b['group']])
-            i = W.QTreeWidgetItem(groups[b['group']], [b['name'], b.get('key', '')])
+        for b in self.cfg['actions'] + self.win.store.items:
+            if 'auto' not in b and buttons.problem(b): continue
+            g = b.get('group', 'Действия')
+            if g not in groups: groups[g] = W.QTreeWidgetItem(self.ktree, [g])
+            i = W.QTreeWidgetItem(groups[g], [b['name'], b.get('key', '')])
             i.what = b
             if b is at: self.ktree.setCurrentItem(i)
         for i in [q, *groups.values()]:
@@ -287,10 +289,8 @@ class Settings(W.QDialog):
         s = self.kedit.keySequence()
         if s.isEmpty(): return
         what = getattr(self.ktree.currentItem(), 'what', None)
-        same = lambda x: x is what or isinstance(x, str) and x == what
-        busy = [a.text() for k, a in self.win.acts.items() if not same(k) and s in a.shortcuts()] + \
-            [b['name'] for b in self.win.store.items if not same(b) and b.get('key') and QKeySequence(b['key']) == s]
-        if busy: return self.l_key.setText(f'{s.toString()} уже занято: «{busy[0]}». Сначала уберите его там.')
+        busy = self.win.key_owner(s, what)
+        if busy: return self.l_key.setText(f'{s.toString()} уже занято: «{busy}». Сначала уберите его там.')
         self.put_key(s.toString())
 
     def put_key(self, t):
@@ -307,7 +307,8 @@ class Settings(W.QDialog):
         else:
             what.pop('key', None)
             if t: what['key'] = t
-            self.keep(self.win.store.items)
+            if 'auto' in what: self.cfg.put(actions=self.cfg['actions'])
+            else: self.keep(self.win.store.items)
             self.win.fill_buttons()
         self.fill_keys(what)
 
@@ -381,6 +382,12 @@ class Batch(W.QDialog):
         v.setContentsMargins(20, 16, 20, 16)
         v.setSpacing(10)
         v.addWidget(label(f'Файлов: {len(files)}. Что с ними сделать?', 'head'))
+        self.act = Combo()
+        self.act.addItem('Без действия, выбрать шаги ниже', None)
+        for a in win.cfg['actions']: self.act.addItem(a['name'], a)
+        self.act.setCurrentIndex(max(0, self.act.findText(was.get('act', ''))) if was.get('act') else 0)
+        self.act.setEnabled(bool(win.cfg['actions']))
+        self.act.currentIndexChanged.connect(lambda *_: self.refresh())
         self.size = Combo()
         self.size.addItem('Не менять размер', None)
         for b in win.store.items:
@@ -390,6 +397,7 @@ class Batch(W.QDialog):
         self.prof.addItems(list(win.profiles))
         self.prof.setCurrentText(win.cfg['profile'] or '')
         f = W.QFormLayout()
+        f.addRow('Действие', self.act)
         f.addRow('Размер', self.size)
         v.addLayout(f)
         self.c = {}
@@ -400,10 +408,10 @@ class Batch(W.QDialog):
             self.c[k].toggled.connect(self.refresh)
             v.addWidget(self.c[k])
             if k == 'cmyk': v.addWidget(self.prof)
-        if not win.profiles:
-            self.c['cmyk'].setChecked(False)
-            self.c['cmyk'].setEnabled(False)
+        if not win.profiles: self.c['cmyk'].setChecked(False)
         self.size.currentIndexChanged.connect(self.refresh)
+        self.why = label('', 'bad')
+        v.addWidget(self.why)
         self.b_dir = push('', self.pick)
         v.addWidget(self.b_dir)
         self.go = push('Начать', self.accept, True)
@@ -411,9 +419,15 @@ class Batch(W.QDialog):
         self.refresh()
 
     def refresh(self, *_):
-        self.prof.setEnabled(self.c['cmyk'].isChecked())
+        w, a = self.win, self.act.currentData()
+        bad = a and (rules.trouble(a['steps'], w.store.items, w.els, w.profiles) or not a['steps'] and 'в нём нет шагов')
+        self.why.setText(f'Действие пока не выполнится: {bad}.' if bad else '')
+        self.why.setVisible(bool(bad))
+        self.size.setEnabled(not a)
+        for k, c in self.c.items(): c.setEnabled(not a and (k != 'cmyk' or bool(w.profiles)))
+        self.prof.setEnabled(self.c['cmyk'].isChecked() or bool(a))
         self.b_dir.setText('Папка для готовых: ' + self.fontMetrics().elidedText(self.dir, Qt.TextElideMode.ElideMiddle, 300))
-        self.go.setEnabled(self.size.currentIndex() > 0 or any(c.isChecked() for c in self.c.values()))
+        self.go.setEnabled(not bad and bool(a or self.size.currentIndex() > 0 or any(c.isChecked() for c in self.c.values())))
 
     def pick(self):
         self.dir = W.QFileDialog.getExistingDirectory(self, 'Папка для готовых файлов', self.dir) or self.dir
@@ -421,7 +435,10 @@ class Batch(W.QDialog):
 
     def result_acts(self):
         w, on = self.win, {k: c.isChecked() for k, c in self.c.items()}
-        w.cfg.put(batch=dict(on, size=self.size.currentText()))
+        a = self.act.currentData()
+        w.cfg.put(batch=dict(on, size=self.size.currentText(), act=a['name'] if a else ''))
+        if a:
+            return [dict(do='play', name=a['name'], steps=a['steps'], env=w.env([], self.prof.currentText(), folder='', burn=True))], self.dir
         acts, b = [], self.size.currentData()
         if b: acts.append(dict(do='quite', name=b['name'], steps=b['steps']))
         if on['cmyk']: acts.append(dict(do='cmyk', profile=w.profiles.get(self.prof.currentText()), black=w.cfg['black'] / 100))

@@ -6,6 +6,7 @@ import glob
 import io
 import math
 import os
+import re
 import zlib
 import numpy as np
 import fitz
@@ -161,6 +162,9 @@ def fn_eval(fn, x):
         r = [float(v) for v in fn.Range]
         out = [min(max(v, r[2 * i]), r[2 * i + 1]) for i, v in enumerate(out)]
     return out
+
+
+REWRITE = re.compile(rb'(?<![A-Za-z])(rg|RG|cs|CS|scn?|SCN?|BI)(?![A-Za-z])')      # после них команды могут замениться
 
 
 class Report:
@@ -568,6 +572,14 @@ class Worker:
             s.write(pikepdf.unparse_content_stream(out))
 
     # ---- поток команд ----
+    def commands(self, src):
+        """Контуры и текст на цвет не влияют, а в векторе их миллионы: целиком поток читается, только если его придётся переписать."""
+        if self.convert:
+            c = src.obj.get('/Contents') if isinstance(src, pikepdf.Page) else src
+            if any(REWRITE.search(s.read_bytes()) for s in (c if isinstance(c, Array) else [c] if c is not None else [])):
+                return pikepdf.parse_content_stream(src)
+        return pikepdf.parse_content_stream(src, 'q Q rg RG k K g G cs CS sc scn SC SCN Do gs sh Tf BI ID EI')
+
     def content(self, src, res, gray, inks, state=None):
         """Возвращает (команды, изменились ли, баланс q/Q)."""
         res = res if res is not None else Dictionary()
@@ -582,7 +594,7 @@ class Worker:
         def emit(vals, s):
             out.append(I([round(float(v), 4) for v in vals], Operator(setop[len(vals)][s])))
 
-        for ins in pikepdf.parse_content_stream(src):
+        for ins in self.commands(src):
             op = str(ins.operator)
             a = ins.operands
             if op == 'q':
