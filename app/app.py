@@ -6,6 +6,7 @@ import os
 import sys
 import traceback
 
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')      # до numpy: иначе каждый процесс просит у Windows сотни лишних МБ
 APP = 'PDF на пластину'
 HOME = os.environ.get('PLATEMARKS_HOME') or os.path.join(os.environ.get('APPDATA', '.'), 'PDF-plate')
 CFG = os.path.join(HOME, 'settings.json')
