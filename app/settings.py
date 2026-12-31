@@ -8,6 +8,7 @@ from PyQt6 import QtWidgets as W
 import buttons
 import convert
 import rules
+import strip
 from version import VERSION
 from window import APP, THEMES, Combo, DSpin, FontCombo, Spin, explain, label, push, row
 
@@ -81,6 +82,12 @@ class Settings(W.QDialog):
         f.addRow('Размер шрифта', s)
         f.addRow('При открытии показать', choice([('sheet', 'Весь лист'), ('marks', 'Низ листа крупно, где шкала')], self.cfg['start'],
                                                  lambda x: self.win.option(start=x)))
+        v.addWidget(W.QFrame(objectName='line'))
+        f = self.form(v)
+        f.addRow('Миниатюры страниц', choice([*strip.PLACES, ('off', 'Не показывать')], self.cfg['strip'] if self.cfg['strip_on'] else 'off',
+                                             lambda x: self.win.option(strip_on=False) if x == 'off' else self.win.option(strip=x, strip_on=True)))
+        f.addRow('Размер миниатюр', choice([(k, n) for k, n, _ in strip.SIZES], self.cfg['strip_size'], lambda x: self.win.option(strip_size=x)))
+        v.addWidget(label('Лента видна, когда в файле больше одной страницы. Показать или скрыть её: F4.', 'muted'))
         v.addStretch()
 
     # ---- цвет ----

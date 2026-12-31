@@ -25,6 +25,7 @@ import impose
 import marks
 import rules
 import seps
+import strip
 import theme
 import updater
 from version import VERSION
@@ -214,7 +215,8 @@ class Config(dict):
     def __init__(self, profiles):
         super().__init__(elements=marks.default_elements(), profile=convert.default_profile(profiles), black=15, theme='system',
                          ui_font='Segoe UI', ui_size=9, suffix='_plate', where='same', folder='', after='ask', start='sheet',
-                         updates=True, recent=[], batch={}, folded=[], keys={}, over=98, over_auto=False, warn_spots=True, actions=[])
+                         updates=True, recent=[], batch={}, folded=[], keys={}, over=98, over_auto=False, warn_spots=True, actions=[],
+                         strip='bottom', strip_on=True, strip_size='mid')
         self.update(self.read())
         if self['profile'] not in profiles: self['profile'] = convert.default_profile(profiles)
         if any('id' not in e for e in self['elements']):
@@ -343,6 +345,7 @@ class Win(W.QMainWindow):
         act('plus', 'Крупнее', lambda: self.zoom(1.25), ('Ctrl+=', 'Ctrl++'), None, 'plus')
         act('fit', 'Весь лист', self.fit, 'Ctrl+0', None, 'fit')
         act('bottom', 'Показать шкалу крупно', self.zoom_bottom, 'Ctrl+1', None, 'marks')
+        act('strip', 'Показывать миниатюры', self.flip_strip, 'F4', 'Показать или скрыть миниатюры страниц')
         act('upd', 'Проверить обновления', lambda: self.look_update(True))
         act('about', 'О программе', lambda: W.QMessageBox.information(self, APP, f'{APP}, версия {VERSION}'))
         act('cmyk', 'Перевести RGB в CMYK', self.do_cmyk, (), 'Перевести RGB в выбранный профиль и убрать ICC-метки')
@@ -356,6 +359,7 @@ class Win(W.QMainWindow):
         act('clear', 'Убрать всё', self.clear_marks, (), 'Убрать с листа шкалу и подписи')
         self.acts['rgb'].setCheckable(True)
         self.acts['plates'].setCheckable(True)
+        self.acts['strip'].setCheckable(True)
         A = self.acts
         mb = self.menuBar()
         m = mb.addMenu('Файл')
@@ -370,6 +374,14 @@ class Win(W.QMainWindow):
         self.m_acts.addAction(A['edit'])
         m = mb.addMenu('Вид')
         for k in ('fit', 'bottom', 'plus', 'minus', None, 'plates', 'rgb', None, 'prev', 'next', None): m.addAction(A[k]) if k else m.addSeparator()
+        self.m_strip = m.addMenu('Миниатюры страниц')
+        self.m_strip.addAction(A['strip'])
+        self.a_strip = {}
+        for key, opts in (('strip', strip.PLACES), ('strip_size', strip.SIZES)):
+            self.m_strip.addSeparator()
+            for k, n, *_ in opts:
+                a = self.a_strip[key, k] = self.m_strip.addAction(n, lambda key=key, k=k: self.option(**{key: k, 'strip_on': True}))
+                a.setCheckable(True)
         t = m.addMenu('Тема')
         self.a_theme = {}
         for k, n in THEMES:
@@ -414,6 +426,15 @@ class Win(W.QMainWindow):
         self.view = View(self)
         self.view.setFrameShape(W.QFrame.Shape.NoFrame)
         self.view.setScene(self.scene)
+        self.strip, self.strip_line = strip.Strip(self), W.QFrame(objectName='line')
+        middle = W.QWidget()
+        self.middle = W.QVBoxLayout(middle)
+        self.middle.setContentsMargins(0, 0, 0, 0)
+        self.middle.setSpacing(0)
+        self.middle.addWidget(self.view, 1)
+        for w in (self.strip_line, self.strip):
+            self.middle.addWidget(w)
+            w.hide()
         self.hint = W.QLabel('Перетащите сюда PDF\nили нажмите «Открыть…»', self.view)
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -513,7 +534,7 @@ class Win(W.QMainWindow):
         outer.addStretch()
 
         sp = W.QSplitter()
-        for w in (left, self.view, right): sp.addWidget(w)
+        for w in (left, middle, right): sp.addWidget(w)
         sp.setHandleWidth(1)
         sp.setStretchFactor(1, 1)
         for i in range(3): sp.setCollapsible(i, False)
@@ -538,8 +559,23 @@ class Win(W.QMainWindow):
             if a.pic: a.setIcon(theme.icon(a.pic))
         for k, a in self.a_theme.items(): a.setChecked(k == self.cfg['theme'])
         self.view.setBackgroundBrush(QColor(theme.now['canvas']))
+        self.place_strip()
         big = self.cfg['ui_size'] + 6
         self.hint.setStyleSheet(f'color:{theme.now["text"]};font-size:{big}pt;background:transparent')
+
+    def place_strip(self):
+        """Лента миниатюр: снизу или сверху, показана или нет."""
+        c, D = self.cfg, W.QBoxLayout.Direction
+        self.middle.setDirection(D.BottomToTop if c['strip'] == 'top' else D.TopToBottom)
+        self.acts['strip'].setChecked(bool(c['strip_on']))
+        for (key, k), a in self.a_strip.items(): a.setChecked(c[key] == k)
+        self.strip.fill()
+        self.middle.activate()
+
+    def flip_strip(self):
+        self.option(strip_on=not self.cfg['strip_on'])
+        if self.cfg['strip_on'] and self.doc is not None and len(self.doc) < 2:
+            self.statusBar().showMessage('В файле одна страница. Миниатюры видны, когда страниц больше.', 6000)
 
     def set_keys(self):
         """Горячие клавиши: свои из настроек или исходные."""
@@ -558,6 +594,7 @@ class Win(W.QMainWindow):
     def option(self, **k):
         self.cfg.put(**k)
         if k.keys() & {'theme', 'ui_font', 'ui_size'}: self.look()
+        if k.keys() & {'strip', 'strip_on', 'strip_size'}: self.place_strip()
         if 'profile' in k: self.cb_prof.setCurrentText(k['profile'])
 
     def settings(self):
@@ -776,11 +813,14 @@ class Win(W.QMainWindow):
         self.unload()
         self.work, self.doc, self.pike = work, fitz.open(work), pikepdf.open(work)
         self.page = min(self.page, len(self.doc) - 1)
+        self.strip.fill()
+        self.middle.activate()                        # лист подгоняется уже под новую высоту
 
     def unload(self):
         self.scene.clear()
         self.items, self.patch, self.cover, self.fine = {}, None, None, None
         self.drop_extra()
+        self.strip.release()
         if self.doc is not None: self.doc.close(); self.pike.close()
         self.work = self.doc = self.pike = None
 
@@ -789,6 +829,7 @@ class Win(W.QMainWindow):
         if self.busy: self.stop()
         self.unload()
         self.path, self.hist, self.pos, self.page, self.on, self.cur, self.saved = None, [], 0, 0, set(), None, None
+        self.strip.fill()
         self.space.clear()
         self.setWindowTitle(APP)
         self.fill_list(); self.show_props(); self.update_state()
@@ -1068,6 +1109,7 @@ class Win(W.QMainWindow):
         m = max(r.width, r.height) * .03
         self.scene.setSceneRect(-m, -m, r.width + 2 * m, r.height + 2 * m)
         self.draw_all()
+        self.strip.at(self.page)
         if self.fitted: self.fit()
         if self.mode: self.refresh()
 
@@ -1654,6 +1696,7 @@ class Win(W.QMainWindow):
         self.end_worker()
         self.srv.close()
         self.unload()
+        self.strip.end()
         self.space.close()
         super().closeEvent(e)
 

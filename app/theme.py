@@ -86,6 +86,7 @@ QTreeWidget#steps::item { padding: 4px 0; }
 QTreeWidget:disabled { color: %(off)s; }
 QListWidget::item { padding: 3px 2px; }
 QListWidget::item:selected, QTreeWidget::item:selected { background: %(select)s; color: %(text)s; }
+QListWidget#strip { border: 0; border-radius: 0; background: %(bar)s; }
 QListWidget#nav { border: 0; border-right: 1px solid %(border)s; border-radius: 0; background: %(bar)s; }
 QListWidget#nav::item { padding: 9px 12px; }
 QLineEdit, QPlainTextEdit { background: %(field)s; color: %(text)s; border: 1px solid %(border)s; border-radius: 4px; padding: 4px 6px; }

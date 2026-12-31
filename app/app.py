@@ -87,6 +87,31 @@ def worker(conn):
             conn.send(('fail', job['id'], msg))
 
 
+def thumbs(conn):
+    """Процесс миниатюр: лента просит страницу, в ответ ширина, высота, шаг строки и точки. None — отпустить файл."""
+    import ctypes
+    import fitz
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x4000)      # не мешать окну и обработке
+    fitz.TOOLS.mupdf_display_errors(False)
+    doc = path = None
+    while True:
+        try:
+            k = conn.recv()
+        except EOFError:
+            return
+        if doc is not None and (k is None or k[0] != path):
+            doc.close()
+            doc = path = None
+        if k is None: continue
+        try:
+            if doc is None: doc, path = fitz.open(k[0]), k[0]
+            pg = doc[k[1]]
+            p = pg.get_pixmap(matrix=fitz.Matrix(k[2] * k[4] / pg.rect.width, k[3] * k[4] / pg.rect.height), alpha=False)
+            conn.send((p.width, p.height, p.stride, bytes(p.samples)))
+        except Exception:
+            conn.send((0, 0, 0, None))
+
+
 def main():
     from window import start
     return start(sys.argv[1:])
