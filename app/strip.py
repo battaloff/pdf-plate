@@ -1,16 +1,21 @@
-"""Лента миниатюр страниц под листом или над ним. Рисует их отдельный процесс, и только те страницы, что видны в ленте."""
-import multiprocessing as mp
+"""Лента миниатюр страниц под листом или над ним. Рисуются в pool.py, и только те страницы, что видны в ленте."""
 from collections import OrderedDict
+import numpy as np
 from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QImage, QPen, QPixmap
 from PyQt6 import QtWidgets as W
-import app as core
 import marks
+import pool
+import seps
 import theme
 
 PLACES = [('bottom', 'Снизу'), ('top', 'Сверху')]
 SIZES = [('small', 'Мелкие', 60), ('mid', 'Средние', 96), ('big', 'Крупные', 150)]
-KEEP = 600                                            # сколько готовых миниатюр помнить
+KEEP = 900                                            # сколько готовых миниатюр помнить
+
+
+def pixmap(w, h, data):
+    return QPixmap.fromImage(QImage(data, w, h, w * 3, QImage.Format.Format_RGB888).copy())
 
 
 class Paint(W.QStyledItemDelegate):
@@ -22,7 +27,7 @@ class Paint(W.QStyledItemDelegate):
         p.save()
         pm = s.picture(n)
         if pm: p.drawPixmap(r, pm)
-        else: p.fillRect(r, QColor('white' if pm is None else c['field']))
+        else: p.fillRect(r, QColor('white' if pm is None and not s.by_inks() else c['field']))
         p.setPen(QPen(QColor(c['accent2'] if cur else c['off']), 3 if cur else 1))
         g = 1.5 if cur else 0
         p.drawRect(QRectF(r).adjusted(-g, -g, g - (not cur), g - (not cur)))
@@ -38,9 +43,8 @@ class Strip(W.QListWidget):
     def __init__(self, win):
         super().__init__(objectName='strip')
         self.win = win
-        self.thumbs, self.cache, self.old, self.want = [], OrderedDict(), {}, None
+        self.thumbs, self.cache, self.made, self.old, self.want = [], OrderedDict(), {}, {}, set()
         self.work = self.path = None
-        self.proc = self.conn = None
         self.setFlow(self.Flow.LeftToRight)
         self.setWrapping(False)
         self.setHorizontalScrollMode(self.ScrollMode.ScrollPerPixel)
@@ -52,10 +56,8 @@ class Strip(W.QListWidget):
         self.customContextMenuRequested.connect(lambda p: win.m_strip.popup(self.mapToGlobal(p)))
         self.currentRowChanged.connect(lambda n: n >= 0 and win.go(n - win.page))
         self.soon = QTimer(self, singleShot=True, interval=0)
-        self.soon.timeout.connect(self.need)
+        self.soon.timeout.connect(lambda: win.pool.kick())
         self.horizontalScrollBar().valueChanged.connect(lambda *_: self.soon.start())
-        self.tick = QTimer(self, interval=15)
-        self.tick.timeout.connect(self.check)
 
     # ---- вид ----
     def fill(self):
@@ -108,71 +110,56 @@ class Strip(W.QListWidget):
         self.soon.start()
 
     # ---- картинки ----
-    def key(self, n):
-        return self.work, n, *self.thumbs[n], self.devicePixelRatioF()
+    def by_inks(self):
+        """Лента сейчас показывает краски, как и большой лист."""
+        return self.win.mode == 'plates' and bool(self.win.cfg['strip_inks'])
+
+    def key(self, n, kind=None):
+        k = self.devicePixelRatioF()
+        w, h = self.thumbs[n]
+        return kind or ('inks' if self.by_inks() else 'page'), self.work, n, max(1, round(w * k)), max(1, round(h * k))
 
     def picture(self, n):
         """Готовая миниатюра. None: ещё нет, False: страница не рисуется."""
-        k = self.key(n)
-        return self.cache[k] if k in self.cache else self.old.get(n)
+        k, off = self.key(n), frozenset(self.win.ink_off)
+        got = self.cache.get(k)
+        if got is None and k[0] == 'inks' and not off: got = self.cache.get(self.key(n, 'page'))     # все краски видны: пока годится обычная
+        if got is None: return self.old.get(n)
+        if not isinstance(got, tuple): return got
+        how = off, self.win.profile()
+        was = self.made.get(k)
+        if was is None or was[0] != how:              # краски уже посчитаны, меняется только их набор
+            a, names, colours = got
+            pic = seps.picture(a, names, seps.shades(colours, how[1]), off, how[1])
+            was = self.made[k] = how, pixmap(pic.shape[1], pic.shape[0], np.ascontiguousarray(pic).tobytes())
+        return was[1]
 
-    def need(self):
-        """Попросить следующую миниатюру: сначала видимые, ближе к открытой странице, потом соседние."""
-        if self.want or not self.thumbs or self.win.doc is None: return
-        wide, cur = self.viewport().width(), self.currentRow()
-        todo = []
+    def next(self):
+        """Следующая миниатюра для pool: сначала видимые, ближе к открытой странице, потом соседние."""
+        if not self.thumbs or self.win.doc is None or len(self.want) >= max(1, pool.SIZE - 1): return   # один процесс всегда для листа
+        wide, cur, todo = self.viewport().width(), self.currentRow(), []
         for n in range(self.count()):
             r = self.visualItemRect(self.item(n))
             if r.right() < -wide: continue
             if r.left() > 2 * wide: break
-            if self.key(n) not in self.cache: todo.append((r.right() < 0 or r.left() > wide, abs(n - cur), n))
+            k = self.key(n)
+            if k not in self.cache and k not in self.want: todo.append((r.right() < 0 or r.left() > wide, abs(n - cur), n, k))
         if not todo: return
-        n = min(todo)[2]
-        if self.proc is None or not self.proc.is_alive():
-            self.end()
-            self.conn, child = mp.Pipe()
-            self.proc = mp.Process(target=core.thumbs, args=(child,), daemon=True)
-            self.proc.start()
-            child.close()
-        self.want = self.key(n)
-        try: self.conn.send(self.want)
-        except OSError: pass                          # процесс упал: check это увидит
-        self.tick.start()
+        k = min(todo)[3]
+        self.want.add(k)
+        return k, lambda r: self.ready(k, r)
 
-    def check(self):
-        try:
-            if not self.conn.poll():
-                if self.proc.is_alive(): return
-                raise EOFError
-            w, h, line, data = self.conn.recv()
-        except (EOFError, OSError):                   # страница уронила процесс: пропускаем её, процесс будет новый
-            k = self.want
-            self.end()
-            return self.ready(k, 0, 0, 0, None)
-        self.ready(self.want, w, h, line, data)
+    def ready(self, k, r):
+        self.want.discard(k)
+        if r is None: v = False
+        elif k[0] == 'page': v = pixmap(r[1], r[0], r[2])
+        else: v = np.frombuffer(r[2], np.uint8).reshape(r[0], r[1], -1), seps.PROCESS + r[3], r[4]
+        self.cache[k] = v
+        while len(self.cache) > KEEP: self.made.pop(self.cache.popitem(last=False)[0], None)
+        self.viewport().update()
 
-    def ready(self, k, w, h, line, data):
-        self.want = None
-        self.tick.stop()
-        pm = False
-        if data: pm = QPixmap.fromImage(QImage(data, w, h, line, QImage.Format.Format_RGB888).copy())
-        self.cache[k] = pm
-        while len(self.cache) > KEEP: self.cache.popitem(last=False)
+    def again(self):
+        """Поменялись краски или вид: то, что готово, показать сразу, остальное дорисовать."""
+        self.old = {}
         self.viewport().update()
         self.soon.start()
-
-    def release(self):
-        """Файл сейчас закроют: процесс не должен его держать."""
-        if self.want: self.end()
-        elif self.conn is not None:
-            try: self.conn.send(None)
-            except OSError: self.end()
-
-    def end(self):
-        self.tick.stop()
-        self.want = None
-        if self.proc is not None:
-            self.proc.terminate()
-            self.proc.join(3)
-            self.conn.close()
-        self.proc = self.conn = None

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 import fitz
 import numpy as np
 import pikepdf
@@ -23,6 +24,7 @@ import buttons
 import convert
 import impose
 import marks
+import pool
 import rules
 import seps
 import strip
@@ -216,7 +218,7 @@ class Config(dict):
         super().__init__(elements=marks.default_elements(), profile=convert.default_profile(profiles), black=15, theme='system',
                          ui_font='Segoe UI', ui_size=9, suffix='_plate', where='same', folder='', after='ask', start='sheet',
                          updates=True, recent=[], batch={}, folded=[], keys={}, over=98, over_auto=False, warn_spots=True, actions=[],
-                         strip='bottom', strip_on=True, strip_size='mid')
+                         strip='bottom', strip_on=True, strip_size='mid', strip_inks=True)
         self.update(self.read())
         if self['profile'] not in profiles: self['profile'] = convert.default_profile(profiles)
         if any('id' not in e for e in self['elements']):
@@ -289,6 +291,7 @@ class Win(W.QMainWindow):
         self.todo, self.trial = [], None              # действия при открытии; куда отдать результат пробы
         self.again = QTimer(self, singleShot=True, interval=250)
         self.again.timeout.connect(self.refresh)
+        self.sheets, self.want = OrderedDict(), set()  # готовые листы и те, что рисуются
         self.proc = self.conn = None                  # рабочий процесс запускается, когда понадобится
         self.space = Space()
         self.profiles = convert.cmyk_profiles()
@@ -346,6 +349,8 @@ class Win(W.QMainWindow):
         act('fit', 'Весь лист', self.fit, 'Ctrl+0', None, 'fit')
         act('bottom', 'Показать шкалу крупно', self.zoom_bottom, 'Ctrl+1', None, 'marks')
         act('strip', 'Показывать миниатюры', self.flip_strip, 'F4', 'Показать или скрыть миниатюры страниц')
+        act('strip_inks', 'Цветоделение и на миниатюрах', lambda: self.option(strip_inks=not self.cfg['strip_inks']), (),
+            'Когда включено цветоделение, миниатюры тоже показывают только выбранные краски')
         act('upd', 'Проверить обновления', lambda: self.look_update(True))
         act('about', 'О программе', lambda: W.QMessageBox.information(self, APP, f'{APP}, версия {VERSION}'))
         act('cmyk', 'Перевести RGB в CMYK', self.do_cmyk, (), 'Перевести RGB в выбранный профиль и убрать ICC-метки')
@@ -360,6 +365,7 @@ class Win(W.QMainWindow):
         self.acts['rgb'].setCheckable(True)
         self.acts['plates'].setCheckable(True)
         self.acts['strip'].setCheckable(True)
+        self.acts['strip_inks'].setCheckable(True)
         A = self.acts
         mb = self.menuBar()
         m = mb.addMenu('Файл')
@@ -376,6 +382,7 @@ class Win(W.QMainWindow):
         for k in ('fit', 'bottom', 'plus', 'minus', None, 'plates', 'rgb', None, 'prev', 'next', None): m.addAction(A[k]) if k else m.addSeparator()
         self.m_strip = m.addMenu('Миниатюры страниц')
         self.m_strip.addAction(A['strip'])
+        self.m_strip.addAction(A['strip_inks'])
         self.a_strip = {}
         for key, opts in (('strip', strip.PLACES), ('strip_size', strip.SIZES)):
             self.m_strip.addSeparator()
@@ -427,6 +434,7 @@ class Win(W.QMainWindow):
         self.view.setFrameShape(W.QFrame.Shape.NoFrame)
         self.view.setScene(self.scene)
         self.strip, self.strip_line = strip.Strip(self), W.QFrame(objectName='line')
+        self.pool = pool.Pool(self, self.sheet_now, self.strip.next, self.sheet_near)
         middle = W.QWidget()
         self.middle = W.QVBoxLayout(middle)
         self.middle.setContentsMargins(0, 0, 0, 0)
@@ -496,6 +504,7 @@ class Win(W.QMainWindow):
         self.cb_prof = Combo()
         self.cb_prof.addItems(list(self.profiles))
         self.cb_prof.setCurrentText(self.cfg['profile'] or '')
+        self.cb_prof.currentTextChanged.connect(lambda *_: (self.refresh(), self.strip.again()))
         self.cb_prof.setToolTip('Профиль для этого файла. Профиль по умолчанию выбирается в настройках')
         self.b_cmyk = knob('cmyk', True)
         for w in (self.l_rgb, self.cb_prof, self.b_cmyk): p.addWidget(w)
@@ -568,6 +577,7 @@ class Win(W.QMainWindow):
         c, D = self.cfg, W.QBoxLayout.Direction
         self.middle.setDirection(D.BottomToTop if c['strip'] == 'top' else D.TopToBottom)
         self.acts['strip'].setChecked(bool(c['strip_on']))
+        self.acts['strip_inks'].setChecked(bool(c['strip_inks']))
         for (key, k), a in self.a_strip.items(): a.setChecked(c[key] == k)
         self.strip.fill()
         self.middle.activate()
@@ -595,6 +605,9 @@ class Win(W.QMainWindow):
         self.cfg.put(**k)
         if k.keys() & {'theme', 'ui_font', 'ui_size'}: self.look()
         if k.keys() & {'strip', 'strip_on', 'strip_size'}: self.place_strip()
+        if 'strip_inks' in k:
+            self.acts['strip_inks'].setChecked(bool(k['strip_inks']))
+            self.strip.again()
         if 'profile' in k: self.cb_prof.setCurrentText(k['profile'])
 
     def settings(self):
@@ -795,6 +808,7 @@ class Win(W.QMainWindow):
         self.path, self.page, self.fitted, self.on, self.infos, self.cur = path, 0, True, set(), {}, None
         self.mode, self.ink_off, self.todo = None, set(), []
         self.load(work)
+        self.sheets.clear()
         self.space.clear(keep=(work,))
         self.hist, self.pos = [], 0
         self.push('открыт')
@@ -820,7 +834,8 @@ class Win(W.QMainWindow):
         self.scene.clear()
         self.items, self.patch, self.cover, self.fine = {}, None, None, None
         self.drop_extra()
-        self.strip.release()
+        self.pool.release()
+        self.want.clear(); self.strip.want.clear()
         if self.doc is not None: self.doc.close(); self.pike.close()
         self.work = self.doc = self.pike = None
 
@@ -828,6 +843,8 @@ class Win(W.QMainWindow):
         if self.batch or not self.leave(): return
         if self.busy: self.stop()
         self.unload()
+        self.pool.end()
+        self.sheets.clear()
         self.path, self.hist, self.pos, self.page, self.on, self.cur, self.saved = None, [], 0, 0, set(), None, None
         self.strip.fill()
         self.space.clear()
@@ -947,40 +964,111 @@ class Win(W.QMainWindow):
         for it in self.items.values(): it.setVisible(self.mode != 'plates')
         self.update_state()
         self.refresh()
+        self.strip.again()
 
     def drop_extra(self):
         for it in (self.cover, self.fine):
             if it is not None: self.scene.removeItem(it)
         self.cover = self.fine = None
-        if self.extra and self.extra[0][0] == 'plates': self.extra[1].close()
+        if self.extra and self.extra[0][0] == 'sheet': self.extra[1].close()
         self.extra = None
 
+    def profile(self):
+        return self.profiles.get(self.cb_prof.currentText())
+
     def refresh(self):
-        """Посчитать показ для этой страницы, если он ещё не посчитан."""
+        """Показать краски или RGB этой страницы. Если они ещё не посчитаны, посчитать."""
         if not self.mode or self.doc is None: return
-        key = (self.mode, self.work, self.page, self.mark()[1] if self.mode == 'plates' else '')
+        if self.mode == 'plates':
+            k = self.sheet_key(self.page)
+            if k is None: return self.again.start()   # подписям нужны краски листа, а файл ещё проверяется
+            if self.cover is not None and self.extra and self.extra[0] == k and self.extra[1].profile == self.profile(): return
+            self.drop_extra()
+            got = self.sheets.get(k)
+            if got is None:
+                self.statusBar().showMessage('Считаю краски…')
+            elif got is False:
+                self.set_mode(None)
+                return W.QMessageBox.warning(self, APP, 'Показать не удалось: страница не рисуется.')
+            else:
+                self.sheets.move_to_end(k)
+                self.flat, names, colours, path = got
+                self.extra = k, seps.Plates(path or self.work, 0 if path else self.page, self.profile(), names, colours)
+                self.statusBar().clearMessage()
+                self.paint_extra()
+            self.update_state()
+            return self.pool.kick()
+        key = self.mode, self.work, self.page
         if self.extra and self.extra[0] == key: return self.paint_extra()
         if self.busy or self.batch: return self.again.start()
         self.drop_extra()
         self.update_state()
-        k = dict(src=self.work, page=self.page, dst=self.space.new(), key=key)
-        if self.mode == 'plates':
-            k.update(count=len(self.doc), name=self.stem(), elements=[copy.deepcopy(e) for e in self.els if e['id'] in self.on],
-                     profile=self.profiles.get(self.cb_prof.currentText()))
-        self.send(self.mode, **k)
+        self.send(self.mode, src=self.work, page=self.page, dst=self.space.new(), key=key)
 
     def got_extra(self, job, res):
-        """Рабочий процесс посчитал страницу."""
-        now = self.mode and (self.mode, self.work, self.page, self.mark()[1] if self.mode == 'plates' else '')
-        if job['key'] != now: return self.refresh()
+        """Рабочий процесс нашёл RGB на странице."""
+        if self.mode != 'rgb' or job['key'] != (self.mode, self.work, self.page): return self.refresh()
         self.drop_extra()
-        if self.mode == 'plates':
-            self.extra = job['key'], seps.Plates(job['dst'], job['profile'], res)
-        else:
-            self.extra = job['key'], job['dst']
-            if not res: self.statusBar().showMessage('На этой странице видимого RGB нет', 6000)
+        self.extra = job['key'], job['dst']
+        if not res: self.statusBar().showMessage('На этой странице видимого RGB нет', 6000)
         self.paint_extra()
         self.update_state()
+
+    # ---- листы, которые рисует pool ----
+    def sheet_key(self, n):
+        """Лист по краскам. None: он зависит от проверки файла, а она ещё идёт."""
+        els = [e for e in self.els if e['id'] in self.on and marks.applies(e, n + 1, len(self.doc))]
+        if els and not self.info: return None
+        return 'sheet', self.work, n, json.dumps(els, sort_keys=True), *((self.stem(), self.profile()) if els else ())
+
+    def sheet_zoom(self, n, side):
+        r = self.doc[n].rect
+        return min(side / max(r.width, r.height), 3)
+
+    def sheet_job(self, n, plates):
+        k = self.sheet_key(n) if plates else ('page', self.work, n)
+        if k is None or k in self.sheets or k in self.want: return
+        if plates:
+            els = json.loads(k[3])
+            extra = dict(count=len(self.doc), elements=els, profile=self.profile(), name=self.stem(), inks=self.info['inks'][n],
+                         depth=self.info['depth'][n], dst=self.space.new()) if els else None
+            job = 'sheet', self.work, n, self.sheet_zoom(n, 1800), extra
+        else:
+            r, z = self.doc[n].rect, self.sheet_zoom(n, 2200)
+            job = 'page', self.work, n, r.width * z, r.height * z
+        self.want.add(k)
+        return job, lambda r: self.got_sheet(k, r)
+
+    def sheet_now(self):
+        """Краски открытой страницы: самое нужное."""
+        if self.doc is not None and self.mode == 'plates': return self.sheet_job(self.page, True)
+
+    def sheet_near(self):
+        """Соседние страницы заранее: листать можно без ожидания."""
+        if self.doc is None or self.busy or self.batch or self.mode == 'rgb': return
+        for n in (self.page + 1, self.page - 1):
+            for plates in (True, False) if self.mode else (False,):
+                if 0 <= n < len(self.doc) and (j := self.sheet_job(n, plates)): return j
+
+    def got_sheet(self, k, r):
+        self.want.discard(k)
+        if k[1] != self.work: return
+        if r is None: self.keep(k, False)
+        elif k[0] == 'page': self.keep(k, r)
+        else: self.keep(k, (np.frombuffer(r[2], np.uint8).reshape(r[0], r[1], -1), seps.PROCESS + r[3], r[4], r[5]))
+        if self.mode == 'plates' and k == self.sheet_key(self.page): self.refresh()
+
+    def keep(self, k, v):
+        """Помнить последние листы, не больше 200 МБ."""
+        size = lambda v: 0 if not v else len(v[2]) if isinstance(v[0], int) else v[0].nbytes
+        self.sheets[k] = v
+        now = self.extra and self.extra[0]
+        for old in [x for x in self.sheets if x not in (k, now)]:
+            if sum(map(size, self.sheets.values())) < 200e6: break
+            v = self.sheets.pop(old)
+            if old[0] == 'sheet' and v and v[3]:
+                try: os.remove(v[3])
+                except OSError: pass
 
     def paint_extra(self):
         if self.cover is not None: self.scene.removeItem(self.cover)
@@ -988,8 +1076,6 @@ class Win(W.QMainWindow):
         if self.mode == 'rgb':
             pm = QPixmap(self.extra[1], 'PNG')
         else:
-            pl = self.extra[1]
-            self.flat = pl.planes(min(1800 / max(w, h), 3))[0]
             pm = self.plates_pix(self.flat)
         self.cover = W.QGraphicsPixmapItem(pm, self.sheet)
         self.cover.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -1000,8 +1086,8 @@ class Win(W.QMainWindow):
         self.sharp.start()
 
     def plates_pix(self, a):
-        pic = np.ascontiguousarray(self.extra[1].picture(a, set(self.extra[1].names) - self.ink_off))
-        return QPixmap.fromImage(QImage(pic.data, pic.shape[1], pic.shape[0], pic.shape[1] * 3, QImage.Format.Format_RGB888).copy())
+        pic = self.extra[1].picture(a, self.ink_off)
+        return strip.pixmap(pic.shape[1], pic.shape[0], np.ascontiguousarray(pic).tobytes())
 
     def paint_plates(self, on):
         """Видимая часть форм под текущее увеличение."""
@@ -1053,6 +1139,7 @@ class Win(W.QMainWindow):
         self.ink_off = off
         self.fill_inks()
         if self.mode == 'plates' and self.extra: self.paint_extra()
+        self.strip.again()
 
     def ink_toggled(self, i, _):
         n = i.text(0)
@@ -1062,7 +1149,7 @@ class Win(W.QMainWindow):
 
     def ink_solo(self, i, _):
         n = i.text(0)
-        QTimer.singleShot(0, lambda: self.ink_set(set(self.ink_names()) - {n}))
+        QTimer.singleShot(0, lambda: self.ink_set((set(self.ink_names()) | set(self.info['spots'] if self.info else [])) - {n}))
 
     def probe(self, p):
         """Проценты красок под мышкой."""
@@ -1096,14 +1183,20 @@ class Win(W.QMainWindow):
         pg = self.doc[self.page]
         r = pg.rect
         self.size_pt = (r.width, r.height)
-        z = min(2200 / max(r.width, r.height), 3)
+        z = self.sheet_zoom(self.page, 2200)
         self.sheet = W.QGraphicsRectItem(0, 0, r.width, r.height)
         self.sheet.setBrush(QColor('white'))
         self.sheet.setPen(QPen(Qt.PenStyle.NoPen))
         self.sheet.setFlag(self.sheet.GraphicsItemFlag.ItemClipsChildrenToShape)
         self.scene.addItem(self.sheet)
         self.l_size.setText(f'{r.width / marks.MM:.0f} × {r.height / marks.MM:.0f} мм   ')
-        base = W.QGraphicsPixmapItem(self.pix(pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)), self.sheet)
+        k = 'page', self.work, self.page
+        if not self.sheets.get(k):
+            p = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+            self.keep(k, (p.height, p.width, p.samples))
+        self.sheets.move_to_end(k)
+        h, w, data = self.sheets[k]
+        base = W.QGraphicsPixmapItem(strip.pixmap(w, h, data), self.sheet)
         base.setScale(1 / z)
         base.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         m = max(r.width, r.height) * .03
@@ -1112,6 +1205,7 @@ class Win(W.QMainWindow):
         self.strip.at(self.page)
         if self.fitted: self.fit()
         if self.mode: self.refresh()
+        self.pool.kick()
 
     @staticmethod
     def pix(p):
@@ -1440,7 +1534,7 @@ class Win(W.QMainWindow):
         self.job = dict(k, do=do, id=self.jid)
         self.busy = True
         self.bar.setRange(0, 0); self.bar.show(); self.b_stop.show()
-        self.statusBar().showMessage(dict(look='Проверяю файл…', act='Выполняю…', save='Записываю…', plates='Считаю краски…', rgb='Ищу RGB…')[do])
+        self.statusBar().showMessage(dict(look='Проверяю файл…', act='Выполняю…', save='Записываю…', rgb='Ищу RGB…')[do])
         self.conn.send(self.job)
         self.update_state()
 
@@ -1651,10 +1745,10 @@ class Win(W.QMainWindow):
             else:
                 self.batch['bad'].append(f'{name}: {res}')
             return self.next_file()
-        if not good and job['do'] in ('plates', 'rgb'):
+        if not good and job['do'] == 'rgb':
             self.set_mode(None)
             return W.QMessageBox.warning(self, APP, 'Показать не удалось: ' + res)
-        if job['do'] in ('plates', 'rgb'): return self.got_extra(job, res)
+        if job['do'] == 'rgb': return self.got_extra(job, res)
         if job.get('dry'):
             try: os.remove(job['dst'])
             except OSError: pass
@@ -1714,7 +1808,7 @@ class Win(W.QMainWindow):
         self.end_worker()
         self.srv.close()
         self.unload()
-        self.strip.end()
+        self.pool.end()
         self.space.close()
         super().closeEvent(e)
 

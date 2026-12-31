@@ -70,12 +70,12 @@ BI /W 2 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00\x00\x00\xff EI
 
 src, dst = os.path.join(T, 'слож.pdf'), os.path.join(T, 'out.pdf')
 build(src)
-rep, inks = engine.analyze(src)
+rep, inks, _ = engine.analyze(src)
 print('   ', rep.text(), inks, rep.warnings)
 ok('анализ видит RGB', rep.has_rgb and rep.rgb_images >= 5 and rep.rgb_shadings == 1 and rep.icc >= 2 and rep.intent)
 ok('пантон найден', 'PANTONE 485 C' in inks[0])
 r = engine.process(src, dst, [], True, PROF)
-rep2, inks2 = engine.analyze(dst)
+rep2, inks2, _ = engine.analyze(dst)
 ok('после перевода RGB нет', not rep2.needs, rep2.text() + ' ' + str(r.warnings))
 ok('нет ошибок перевода', not r.warnings, str(r.warnings))
 ok('пантон сохранён', 'PANTONE 485 C' in inks2[0])
@@ -183,7 +183,7 @@ body = b'1 0 0 0 k 0 0 600 100 re f\n'
 for i, (c, _, _) in enumerate(want):
     body += c + b' %d 10 30 50 re f\n' % (10 + 50 * i) if i < 9 else b'q ' + c + b' 1 0 0 1 %d 10 cm /F Do Q\n' % (10 + 50 * i)
 p.Contents = q.make_stream(body); o1, o2 = os.path.join(T, 'ов1.pdf'), os.path.join(T, 'ов2.pdf'); q.save(o1); q.close()
-r = engine.run(o1, o2, [dict(do='over', least=.98)], 'x'); pl = seps.Plates(o2, PROF, {}); a = pl.planes(1)[0]; pl.close()
+r = engine.run(o1, o2, [dict(do='over', least=.98)], 'x'); pl = seps.Plates(o2, 0, PROF); a = pl.planes(1)[0]; pl.close()
 got = [(round(a[60, 25 + 50 * i][0] / 2.55), round(a[60, 25 + 50 * i][3] / 2.55)) for i in range(len(want))]
 ok('чёрный оверпринт', got == [w[1:] for w in want], f'{got} {r["done"]}')
 q = pikepdf.new(); q.add_blank_page(page_size=(100, 100))

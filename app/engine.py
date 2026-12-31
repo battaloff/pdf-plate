@@ -5,6 +5,7 @@ import shutil
 import datetime
 import fitz
 import pikepdf
+from pikepdf import Array, Dictionary, Name
 import convert
 import fonts
 import impose
@@ -33,9 +34,8 @@ def analyze(path, progress=None):
     with pdf:
         w = convert.Worker(pdf, doc, progress=progress)
         w.run()
-        inks = w.page_inks
     doc.close()
-    return w.rep, inks
+    return w.rep, w.page_inks, w.page_depth
 
 
 def write(pdf, path):
@@ -143,7 +143,7 @@ class Run:
         if k == 'folder': return self.env['folder']
         f = self.known
         if k in ('rgb', 'needs', 'spots', 'nspots', 'ink') and 'rgb' not in f:
-            rep, inks = analyze(self.cur, self.progress)
+            rep, inks, _ = analyze(self.cur, self.progress)
             f.update(rgb=rep.has_rgb, needs=rep.needs, spots=rep.spots, nspots=len(rep.spots), ink=sorted({n for p in inks for n in p} | set(rep.spots)))
         elif k not in f:
             with fitz.open(self.cur) as d:
@@ -210,37 +210,17 @@ def single(src, page, dst):
         write(b, dst)
 
 
-def spot_colours(pdf, doc):
-    """Запасной цвет каждого пантона в CMYK, чтобы показать его на экране."""
-    w = convert.Worker(pdf, doc)
-    w.run()
-    out = {}
-    for n, o in w.spot_cs.items():
-        try:
-            c = w.cs(o[2])
-            v = [float(x) for x in convert.fn_eval(o[3], 1.0)]
-            if c.kind == 'gray': v = [0, 0, 0, 1 - v[0]]
-            elif c.kind == 'lab': v = [v[0] / 100] * 3
-            if len(v) == 3:
-                k = 1 - max(v)
-                v = [1 - x - k for x in v] + [k]
-            out[n] = tuple(min(max(x, 0), 1) for x in v)
-        except Exception:
-            continue
-    return out
-
-
-def page_file(src, page, count, elements, profile, name, dst):
-    """Страница с тем, что поставлено на лист, — для цветоделения. Возвращает цвета пантонов."""
-    t = dst + '.one'
-    try:
-        single(src, page, t)
-        process(t, dst, elements, False, profile, name=name, at=(page + 1, count))
-    finally:
-        if os.path.exists(t): os.remove(t)
-    pdf, doc = open_pair(dst)
-    with pdf, doc:
-        return spot_colours(pdf, doc)
+def page_file(src, page, count, elements, profile, name, inks, depth, colours, dst):
+    """Страница с тем, что поставлено на лист, — для цветоделения. inks, depth: что о странице узнала проверка файла,
+    colours: запасные цвета пантонов."""
+    with pikepdf.open(src) as a, pikepdf.new() as b:
+        b.pages.append(a.pages[page])
+        spot = lambda n: Array([Name.Separation, Name('/' + n), Name.DeviceCMYK, Dictionary(
+            FunctionType=2, Domain=[0, 1], C0=[0] * 4, C1=list(colours.get(n, (0, 0, 0, .6))), N=1)])
+        cs = [(n, None if n in ('Cyan', 'Magenta', 'Yellow', 'Black') else spot(n)) for n in inks]
+        marks.stamp_page(b, b.pages[0], page + 1, count, elements, marks.Maker(b, convert.Color(profile).image if profile else None),
+                         name, cs, depth, datetime.datetime.now())
+        b.save(dst, compress_streams=False)
 
 
 class Paint:

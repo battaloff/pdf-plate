@@ -88,6 +88,10 @@ class Settings(W.QDialog):
         f.addRow('Миниатюры страниц', choice([*strip.PLACES, ('off', 'Не показывать')], self.cfg['strip'] if self.cfg['strip_on'] else 'off',
                                              lambda x: self.win.option(strip_on=False) if x == 'off' else self.win.option(strip=x, strip_on=True)))
         f.addRow('Размер миниатюр', choice([(k, n) for k, n, _ in strip.SIZES], self.cfg['strip_size'], lambda x: self.win.option(strip_size=x)))
+        k = W.QCheckBox('Показывать цветоделение и на миниатюрах')
+        k.setChecked(bool(self.cfg['strip_inks']))
+        k.toggled.connect(lambda x: self.win.option(strip_inks=x))
+        v.addWidget(k)
         v.addWidget(label('Лента видна, когда в файле больше одной страницы. Показать или скрыть её: F4.', 'muted'))
         v.addStretch()
 

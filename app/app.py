@@ -42,10 +42,10 @@ def look(path, step):
     import engine
     import fitz
     import fonts
-    rep, inks = engine.analyze(path, step)
+    rep, inks, depth = engine.analyze(path, step)
     with fitz.open(path) as doc:
         f = fonts.summary(doc)
-    return dict(text=rep.text(), needs=rep.needs, rgb=rep.has_rgb, spots=rep.spots, inks=inks, fonts=f)
+    return dict(text=rep.text(), needs=rep.needs, rgb=rep.has_rgb, spots=rep.spots, inks=inks, depth=depth, fonts=f)
 
 
 def worker(conn):
@@ -58,10 +58,6 @@ def worker(conn):
             return
         step = lambda i, n: conn.send(('step', job['id'], i, n))
         try:
-            if job['do'] == 'plates':
-                conn.send(('done', job['id'], engine.page_file(job['src'], job['page'], job['count'], job['elements'], job['profile'],
-                                                               job['name'], job['dst'])))
-                continue
             if job['do'] == 'rgb':
                 conn.send(('done', job['id'], engine.rgb_mask(job['src'], job['page'], job['dst'])))
                 continue
@@ -87,29 +83,57 @@ def worker(conn):
             conn.send(('fail', job['id'], msg))
 
 
-def thumbs(conn):
-    """Процесс миниатюр: лента просит страницу, в ответ ширина, высота, шаг строки и точки. None — отпустить файл."""
+def painter(conn):
+    """Рисует страницы, см. pool.py. Задание: (вид, файл, страница, …), None — отпустить файл. Ответ None: страница не рисуется.
+    page: ширина и высота в точках экрана → (высота, ширина, точки RGB).
+    inks: то же → (высота, ширина, краски, пантоны и их цвета, None).
+    sheet: увеличение и что поставлено на лист → то же, последним файл, который рисовали."""
     import ctypes
     import fitz
     ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x4000)      # не мешать окну и обработке
     fitz.TOOLS.mupdf_display_errors(False)
     doc = path = None
+
+    def paint(kind, _, page, *a):
+        if kind == 'page':
+            w, h = a
+            r = doc[page].rect
+            p = doc[page].get_pixmap(matrix=fitz.Matrix(w / r.width, h / r.height), alpha=False)
+            return p.height, p.width, p.samples
+        import seps
+        if kind == 'inks':
+            w, h = a
+            pg = doc[page]
+            found = seps.spots(pg)
+            return h, w, seps.planes(pg, found[0], (0, 0, w, h), w / pg.rect.width, h / pg.rect.height).tobytes(), found[1], found[2], None
+        z, extra = a
+        if extra is None: return sheet(doc, page, z) + (None,)
+        import engine
+        engine.page_file(path, page, colours=seps.spots(doc[page])[2], **extra)
+        with fitz.open(extra['dst']) as d: return sheet(d, 0, z) + (extra['dst'],)
+
+    def sheet(d, page, z):
+        import seps
+        pg = d[page]
+        found = seps.spots(pg)
+        a = seps.planes(pg, found[0], (pg.rect * fitz.Matrix(z, z)).irect, z, z)
+        return a.shape[0], a.shape[1], a.tobytes(), found[1], found[2]
+
     while True:
         try:
             k = conn.recv()
         except EOFError:
             return
-        if doc is not None and (k is None or k[0] != path):
+        if doc is not None and (k is None or k[1] != path):
             doc.close()
             doc = path = None
         if k is None: continue
         try:
-            if doc is None: doc, path = fitz.open(k[0]), k[0]
-            pg = doc[k[1]]
-            p = pg.get_pixmap(matrix=fitz.Matrix(k[2] * k[4] / pg.rect.width, k[3] * k[4] / pg.rect.height), alpha=False)
-            conn.send((p.width, p.height, p.stride, bytes(p.samples)))
+            if doc is None: doc, path = fitz.open(k[1]), k[1]
+            r = paint(*k)
         except Exception:
-            conn.send((0, 0, 0, None))
+            r = None
+        conn.send(r)
 
 
 def main():
