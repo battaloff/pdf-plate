@@ -9,8 +9,9 @@ import buttons
 import convert
 import rules
 import strip
+import updater
 from version import VERSION
-from window import APP, THEMES, Combo, DSpin, FontCombo, Spin, explain, label, push, row
+from window import APP, THEMES, Combo, DSpin, FontCombo, Spin, explain, label, push, row, say
 
 
 def choice(opts, now, fn):
@@ -35,7 +36,7 @@ class Settings(W.QDialog):
         self.pages = W.QStackedWidget()
         for name, make in (('Вид', self.view), ('Цвет', self.colour), ('Кнопки размеров', self.sizes), ('Шкала и подписи', self.marks),
                            ('Горячие клавиши', self.keys),
-                           ('Сохранение', self.saving), ('Программа', self.program)):
+                           ('Сохранение', self.saving), ('Обновление', self.update_page), ('Программа', self.program)):
             i = W.QListWidgetItem(name, self.nav)
             i.setSizeHint(QSize(150, self.fontMetrics().height() + 18))
             w = W.QWidget()
@@ -356,17 +357,67 @@ class Settings(W.QDialog):
         if d: self.win.option(folder=d)
         self.show_dir()
 
-    # ---- программа ----
-    def program(self, v):
-        v.addWidget(label(f'Версия {VERSION}'))
+    # ---- обновление ----
+    def update_page(self, v):
+        self.l_ver = label(f'Сейчас стоит {VERSION}.')
+        v.addWidget(self.l_ver)
+        self.vers = W.QListWidget()
+        self.vers.setFixedWidth(210)
+        self.notes = W.QPlainTextEdit(readOnly=True)
+        v.addLayout(row(self.vers, self.notes), 1)
+        self.vers.currentItemChanged.connect(lambda *_: self.pick_version())
+        self.b_ver = push('', self.set_version, True)
+        self.b_ver.setEnabled(False)
+        self.b_ver.setText('Поставить')
+        self.b_ver.setMinimumWidth(self.fontMetrics().horizontalAdvance('Вернуться на 10.10.10') + 40)
+        r = row(self.b_ver, push('Проверить сейчас', self.ask_versions))
+        r.addStretch()
+        v.addLayout(r)
         k = W.QCheckBox('Проверять обновления при запуске')
         k.setChecked(bool(self.cfg['updates']))
         k.toggled.connect(lambda x: self.win.option(updates=x))
         v.addWidget(k)
-        r = row(push('Проверить сейчас', lambda: self.win.look_update(True)))
-        r.addStretch()
-        v.addLayout(r)
-        v.addWidget(W.QFrame(objectName='line'))
+        self.asked = False
+        me = self.pages.count()
+        self.pages.currentChanged.connect(lambda i: i == me and not self.asked and self.ask_versions())
+
+    def ask_versions(self):
+        """Список спрашиваем у GitHub, только когда открыли этот раздел."""
+        self.asked = True
+        say(self.l_ver, f'Сейчас стоит {VERSION}. Узнаю, какие версии есть…', '')
+        self.win.versions(self.got_versions)
+
+    def got_versions(self, found, error):
+        if error: return say(self.l_ver, f'Сейчас стоит {VERSION}. Список версий не получен: {error}.', 'bad')
+        self.vers.clear()
+        new = bool(found) and updater.parse(found[0]['version']) > updater.parse(VERSION)
+        for k, m in enumerate(found):
+            here = m['version'] == VERSION
+            t = m['version'] + (', стоит сейчас' if here else ', новая' if new and not k else '')
+            i = W.QListWidgetItem(t + '\n' + '.'.join(reversed(m['date'].split('-'))), self.vers)
+            i.version = m
+            if here or new and not k:
+                f = i.font()
+                f.setBold(True)
+                i.setFont(f)
+            if here: self.vers.setCurrentItem(i)
+        if new: self.vers.setCurrentRow(0)
+        say(self.l_ver, f'Сейчас стоит {VERSION}. ' + (f'Есть новая: {found[0]["version"]}.' if new else 'Это последняя версия.'), 'warn' if new else 'ok')
+        self.pick_version()
+
+    def pick_version(self):
+        m = getattr(self.vers.currentItem(), 'version', None)
+        n = m and updater.parse(m['version'])
+        self.notes.setPlainText(m['notes'].strip() if m else '')
+        self.b_ver.setEnabled(bool(m) and n != updater.parse(VERSION))
+        self.b_ver.setText('Поставить' if not m else 'Уже стоит' if n == updater.parse(VERSION) else
+                           ('Обновить до ' if n > updater.parse(VERSION) else 'Вернуться на ') + m['version'])
+
+    def set_version(self):
+        if self.win.offer_update(self.vers.currentItem().version): self.accept()
+
+    # ---- программа ----
+    def program(self, v):
         v.addWidget(label('Открывать PDF этой программой', 'head'))
         v.addWidget(label('Windows разрешает выбрать это только вам. Откроются параметры Windows: найдите .pdf и выберите «PDF на пластину».', 'muted'))
         b = push('Сделать программой по умолчанию…', lambda: os.startfile('ms-settings:defaultapps?registeredAppUser=PDF-plate'))

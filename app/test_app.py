@@ -109,6 +109,17 @@ if __name__ == '__main__':
     hs = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(H, directory=srv)); threading.Thread(target=hs.serve_forever, daemon=True).start()
     updater.BASE = f'http://127.0.0.1:{hs.server_port}/'; good = hashlib.sha256(body).hexdigest()
     said.clear(); ran = []; updater.install = ran.append
+    # раздел «Обновление»: список версий и возврат на прошлую
+    N = A.sys.modules['version'].VERSION; updater.LIST = updater.BASE + 'list.json'; updater.FILES = updater.BASE
+    rel = lambda v, **k: dict(tag_name='v' + v, published_at='2026-12-30T08:00:00Z', body='что нового в ' + v, assets=[dict(name='PDF-plate-setup.exe', size=len(body), digest='sha256:' + good)], **k)
+    open(os.path.join(srv, 'list.json'), 'w').write(json.dumps([rel('1.0.1'), rel(N), rel('98.0', draft=True), rel('чужой'), dict(rel('1.0.2'), assets=[])]))
+    os.mkdir(os.path.join(srv, 'v1.0.1')); open(os.path.join(srv, 'v1.0.1', 'PDF-plate-setup.exe'), 'wb').write(body)
+    s = S.Settings(w); s.show(); ok('без спроса в сеть не ходит', not s.asked); s.nav.setCurrentRow(6); wait(lambda: s.vers.count() > 0, 10)
+    ok('список версий', [s.vers.item(i).version['version'] for i in range(s.vers.count())] == [N, '1.0.1'] and 'последняя' in s.l_ver.text() and s.b_ver.text() == 'Уже стоит' and not s.b_ver.isEnabled(), s.l_ver.text())
+    s.vers.setCurrentRow(1); ok('выбрана прошлая', s.b_ver.text() == 'Вернуться на 1.0.1' and s.b_ver.isEnabled() and '1.0.1' in s.notes.toPlainText()); s.grab().save(os.path.join(out, 'versions.png'))
+    asks = []; real_exec, real_clicked, real_close = MB.exec, MB.clickedButton, w.close; MB.exec = lambda m: asks.append(m.text()); MB.clickedButton = lambda m: m.buttons()[0]; w.close = lambda: None
+    saved, w.saved = w.saved, w.mark(); s.b_ver.click(); ok('прошлая версия скачана и передана установщику', wait(lambda: bool(ran), 20) and open(ran[0], 'rb').read() == body and 'Вернуться' in asks[0] and not s.isVisible(), str(asks)); w.saved = saved
+    MB.exec, MB.clickedButton, w.close = real_exec, real_clicked, real_close; ran.clear(); updater.LIST = updater.BASE + 'нет'.encode().hex(); s = S.Settings(w, 6); s.show(); ok('нет списка — понятная ошибка', wait(lambda: 'не получен' in s.l_ver.text(), 10), s.l_ver.text()); s.close()
     man(A.sys.modules['version'].VERSION, good); w.look_update(True); wait(lambda: bool(said)); ok('та же версия: обновлять нечего', 'последняя' in said[0], str(said))
     man('99.0', '0' * 64); w.look_update(False); ok('новая версия показана', wait(lambda: w.new is not None, 10) and w.a_upd.isVisible())
     said.clear(); w.load_update(); wait(lambda: bool(said), 20); ok('подменённый файл не запускается', not ran and 'контрольная' in said[0], str(said))

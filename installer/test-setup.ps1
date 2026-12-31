@@ -35,6 +35,26 @@ if (-not (Mine | Where-Object { $old -notcontains $_.Id })) { throw 'после 
 if (Mine | Where-Object { $old -contains $_.Id }) { throw 'старая копия осталась запущенной' }
 'OK обновление поверх открытой программы, она открылась снова'
 
+# возврат на прошлую версию из раздела «Обновление» и обратно, настройки остаются
+function Swap($file, $version) {
+    $before = @((Mine).Id)
+    Run $file "$quiet /RELAUNCH"
+    for ($i = 0; $i -lt 60 -and -not (Mine | Where-Object { $_.MainWindowHandle -ne 0 -and $before -notcontains $_.Id }); $i++) { Start-Sleep -Milliseconds 500 }
+    if (-not (Mine | Where-Object { $_.MainWindowHandle -ne 0 -and $before -notcontains $_.Id })) { throw "версия $version не открылась" }
+    if (Mine | Where-Object { $before -contains $_.Id }) { throw 'прежняя версия осталась запущенной' }
+    $v = (Get-Item $exe).VersionInfo.ProductVersion
+    if ($v -ne $version) { throw "стоит $v, а нужна $version" }
+}
+$now = (Get-Item $exe).VersionInfo.ProductVersion
+$cfg = Join-Path $env:PLATEMARKS_HOME 'settings.json'
+New-Item -ItemType Directory $env:PLATEMARKS_HOME -Force | Out-Null
+[IO.File]::WriteAllText($cfg, '{"theme": "dark", "keys": {"over": "Ctrl+Alt+Shift+B"}, "strip": "top"}')
+Invoke-WebRequest 'https://github.com/battaloff/pdf-plate/releases/download/v1.2.0/PDF-plate-setup.exe' -OutFile "$tmp\old.exe" -UseBasicParsing
+Swap "$tmp\old.exe" '1.2.0'
+Swap $setup $now
+if ((Get-Content $cfg -Raw -Encoding utf8 | ConvertFrom-Json).keys.over -ne 'Ctrl+Alt+Shift+B') { throw 'настройки потерялись' }
+"OK возврат на 1.2.0 и снова ${now}, настройки на месте"
+
 # «Открыть с помощью» и список программ по умолчанию
 $cls = 'HKCU:\Software\Classes'
 $cmd = (Get-Item "$cls\PDF-plate.pdf\shell\open\command").GetValue('')

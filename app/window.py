@@ -1473,31 +1473,46 @@ class Win(W.QMainWindow):
             except Exception as e: self.news.append(('error', updater.explain(e), loud))
         threading.Thread(target=go, daemon=True).start()
 
-    def offer_update(self):
+    def versions(self, fn):
+        """Узнать все выпуски и отдать их fn(список, ошибка)."""
+        def go():
+            try: r = updater.versions(), ''
+            except Exception as e: r = [], updater.explain(e)
+            self.news.append(('versions', r, fn))
+        threading.Thread(target=go, daemon=True).start()
+
+    def offer_update(self, m=None):
+        """Поставить новую версию или ту, что выбрали в настройках. True: скачивание началось."""
+        new = m or self.new
+        back = updater.parse(new['version']) < updater.parse(VERSION)
         if self.upd_busy: return
         if self.busy or self.batch:
             return W.QMessageBox.information(self, APP, 'Сначала дождитесь конца обработки файла.')
         if self.mark() != self.saved and self.doc is not None:
             return W.QMessageBox.information(self, APP, 'Сначала сохраните изменения в открытом файле.')
         if core.others():
-            return W.QMessageBox.information(self, APP, 'Открыто ещё одно окно программы. Сохраните в нём файл и закройте его, потом нажмите «Обновить».')
-        m = W.QMessageBox(W.QMessageBox.Icon.Question, APP, f'Обновить программу до версии {self.new["version"]}?', parent=self)
-        m.setInformativeText((self.new.get('notes') or '').strip()[:1500] +
-                             '\n\nПрограмма закроется, обновится и откроется снова. Настройки сохранятся.')
-        y = m.addButton('Обновить', W.QMessageBox.ButtonRole.AcceptRole)
+            return W.QMessageBox.information(self, APP, 'Открыто ещё одно окно программы. Сохраните в нём файл и закройте его, потом повторите.')
+        m = W.QMessageBox(W.QMessageBox.Icon.Question, APP, (f'Вернуться на версию {new["version"]}?' if back else f'Обновить программу до версии {new["version"]}?'),
+                          parent=W.QApplication.activeModalWidget() or self)
+        m.setInformativeText(('Новых функций в ней не будет, настройки сохранятся. Обратно можно перейти здесь же, а в версиях до 1.3.0 кнопкой «Обновить» вверху окна.'
+                              if back else (new.get('notes') or '').strip()[:1500]) +
+                             '\n\nПрограмма закроется, ' + ('поставит эту версию' if back else 'обновится') + ' и откроется снова.' + ('' if back else ' Настройки сохранятся.'))
+        y = m.addButton('Вернуться' if back else 'Обновить', W.QMessageBox.ButtonRole.AcceptRole)
         m.addButton('Позже', W.QMessageBox.ButtonRole.RejectRole)
         m.exec()
-        if m.clickedButton() is y: self.load_update()
+        if m.clickedButton() is not y: return
+        self.load_update(new)
+        return True
 
-    def load_update(self):
+    def load_update(self, new=None):
+        new = new or self.new
         self.upd_busy, self.upd_stop = True, False
-        self.dlg = W.QProgressDialog('Скачиваю обновление…', 'Отмена', 0, 100, self)
+        self.dlg = W.QProgressDialog(f'Скачиваю версию {new["version"]}…', 'Отмена', 0, 100, self)
         self.dlg.setWindowTitle(APP)
         self.dlg.setWindowModality(Qt.WindowModality.WindowModal)
         self.dlg.setAutoClose(False); self.dlg.setAutoReset(False); self.dlg.setMinimumDuration(0)
         self.dlg.canceled.connect(lambda: setattr(self, 'upd_stop', True))
         self.dlg.setValue(0)
-        new = self.new
 
         def go():
             try:
@@ -1512,6 +1527,9 @@ class Win(W.QMainWindow):
             what, v, loud = self.news.pop(0)
             if what == 'load':
                 if not self.upd_stop: self.dlg.setValue(min(v, 100))
+                continue
+            if what == 'versions':
+                loud(*v)
                 continue
             self.upd_busy = False
             if loud and not self.busy: self.statusBar().clearMessage()
